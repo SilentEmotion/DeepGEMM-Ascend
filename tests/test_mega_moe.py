@@ -277,10 +277,27 @@ def check_correctness(case, num_runs, low_latency=None):
         assert torch.equal(stats, expected_stats), 'cumulative expert counts differ'
 
 
+def check_empty_kernel(case, low_latency=None):
+    case.y.fill_(17)
+    stats = torch.full((case.buffer.num_experts // case.buffer.group.size(),),
+                       23, device=case.y.device, dtype=torch.int32)
+    output = case.run_fused(stats, low_latency=low_latency)
+    torch.npu.synchronize()
+    assert (output == 17).all().item(), 'empty kernel modified output'
+    assert (stats == 23).all().item(), 'empty kernel modified cumulative expert counts'
+
+
 def benchmark(case, skip_baseline_timing=False, low_latency=None):
     profile = partial(bench_msprof, kernel_names='mega_moe_impl', barrier_comm_profiling=True, backend='fast')
     prof = profile(partial(case.run_fused, use_rms_norm=False, low_latency=low_latency))
     on_us = profile(partial(case.run_fused, low_latency=low_latency)).dur_us if case.rms_weight is not None else 0.0
+    if deep_gemm._C._mega_moe_empty_kernel:
+        latencies = torch.tensor((prof.dur_us, on_us), dtype=torch.float32, device='npu')
+        dist.all_reduce(latencies, op=dist.ReduceOp.MAX, group=case.buffer.group)
+        fused_us, on_us = latencies.tolist()
+        rms_latency = f' | RMSNorm on {on_us:.2f} us' if case.rms_weight is not None else ''
+        return f'Empty MegaMoE {fused_us:.2f} us{rms_latency}'
+
     baseline_us = 0.0
     if case.ep_buffer is not None and not skip_baseline_timing:
         kernel_names = ['dispatch_impl', 'dispatch_copy_epilogue_impl',
@@ -328,6 +345,7 @@ def benchmark(case, skip_baseline_timing=False, low_latency=None):
 
 def test(local_rank, args):
     _, num_ranks, group = init_dist(local_rank, args.num_processes)
+    empty_kernel = deep_gemm._C._mega_moe_empty_kernel
 
     def buffer_key(config):
         (hidden, intermediate), experts, topk, tokens, shared, capacity, _ = config
@@ -348,7 +366,7 @@ def test(local_rank, args):
         num_max_tokens = capacity if capacity is not None else max(1, max(config[3] for config in configs))
         # Reuse weights and the reference communicator; rebuild fused views for each token count
         case = MegaMoECase(group, hidden, intermediate_hidden, num_experts, num_topk, num_max_tokens, shared,
-                           activation_clamp=clamp, with_baseline=not args.skip_baseline and num_ranks > 1,
+                           activation_clamp=clamp, with_baseline=not empty_kernel and not args.skip_baseline and num_ranks > 1,
                            base=base, routing=args.routing, rms_norm=args.rms_norm, rms_eps=args.rms_eps,
                            out_dtype=getattr(torch, args.out_dtype))
         def prepare(num_tokens):
@@ -367,7 +385,7 @@ def test(local_rank, args):
                     case.run_fused(low_latency=args.low_latency)
                     if args.rms_norm:
                         case.run_fused(use_rms_norm=False, low_latency=args.low_latency)
-                    if not args.skip_correctness and args.low_latency is None and config[3] <= 4096:
+                    if not empty_kernel and not args.skip_correctness and args.low_latency is None and config[3] <= 4096:
                         case.run_fused(low_latency=True)
                         case.run_fused(low_latency=False)
             finally:
@@ -384,7 +402,10 @@ def test(local_rank, args):
                 if not args.skip_correctness:
                     if case_idx == 1 and case.rms_weight is not None:
                         check_rms_api(case)
-                    check_correctness(case, args.num_correctness_tests, low_latency=args.low_latency)
+                    if empty_kernel:
+                        check_empty_kernel(case, low_latency=args.low_latency)
+                    else:
+                        check_correctness(case, args.num_correctness_tests, low_latency=args.low_latency)
                 if not args.skip_prof:
                     dist_print(benchmark(case, args.skip_baseline_timing, low_latency=args.low_latency), once_in_node=True)
                 else:
@@ -433,7 +454,9 @@ if __name__ == '__main__':
     if args.rms_norm and args.rms_eps is None:
         parser.error('--rms-eps is required when --rms-norm=1')
 
-    args.skip_correctness |= args.num_correctness_tests == 0 or ((args.skip_baseline or args.num_processes == 1) and not args.rms_norm)
+    if not deep_gemm._C._mega_moe_empty_kernel:
+        args.skip_correctness |= (args.skip_baseline or args.num_processes == 1) and not args.rms_norm
+    args.skip_correctness |= args.num_correctness_tests == 0
     hidden, intermediate_hidden = args.hidden, args.intermediate_hidden
     num_shapes = max(len(hidden), len(intermediate_hidden))
     assert len(hidden) in (1, num_shapes) and len(intermediate_hidden) in (1, num_shapes), \

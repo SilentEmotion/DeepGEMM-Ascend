@@ -6,6 +6,9 @@
 #include <deep_gemm/common.hpp>
 #include <deep_gemm/layout/sym_buffer.hpp>
 
+// Keep the normal launch path for the communication experiments.
+#define DG_MEGA_MOE_EMPTY_KERNEL 1
+
 namespace deep_gemm::mega_moe::layout {
 
 // Logical blocks keep the GM stride and task count independent of the MAD shape
