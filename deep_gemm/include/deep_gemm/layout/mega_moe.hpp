@@ -15,6 +15,10 @@ constexpr uint32_t kNumProgressShards = 4;
 constexpr uint8_t kMetadataPrefixesReady = 1, kMetadataComplete = 2;
 constexpr uint32_t kNumMaxRanks = 256, kNumMaxExperts = 1024, kNumMaxLocalExperts = 512;
 
+constexpr __aicore__ bool supports_combine_urma(uint32_t num_ranks) {
+    return num_ranks == 32 or num_ranks == 64;
+}
+
 using deep_gemm::layout::SymBuffer;
 
 // Align major GM buffer regions to 512 bytes; L2 sectors are 128 bytes

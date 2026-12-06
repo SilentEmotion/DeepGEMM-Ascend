@@ -112,15 +112,17 @@ class MegaMoECase:
     def __init__(self, group, hidden, intermediate_hidden, num_experts, num_topk,
                  num_max_tokens_per_rank, num_shared_experts=0, activation_clamp=7.0,
                  with_baseline=True, base=None, rms_norm=False,
-                 out_dtype=torch.bfloat16, rms_eps=None, routing='uniform'):
+                 out_dtype=torch.bfloat16, rms_eps=None, routing='uniform', combine_urma=False):
         assert not rms_norm or rms_eps is not None, 'rms_eps is required when rms_norm is enabled'
         self.routing = routing
         self.clock_align = None
+        self.combine_urma = combine_urma
         rank_idx, num_ranks = group.rank(), group.size()
         num_experts_per_rank = num_experts // num_ranks
         self.buffer = deep_gemm.SymmBuffer(
             group, num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden,
             num_shared_experts=num_shared_experts, base=base)
+        self.urma_rows = self.buffer.prepare_combine_urma() if combine_urma else None
         # Match the BF16 clamp consumed by the fused kernel
         self.activation_clamp = torch.tensor(activation_clamp, dtype=torch.bfloat16, device='cpu').item()
         self.rms_eps, self.out_dtype = rms_eps, out_dtype
@@ -182,11 +184,12 @@ class MegaMoECase:
         buffer.topk_weights[:num_tokens].copy_(self.topk_weights)
         self.y = torch.empty((num_tokens, buffer.hidden), dtype=self.out_dtype, device='npu')
 
-    def run_fused(self, cumulative_local_expert_recv_stats=None, out=None, use_rms_norm=True, low_latency=None, timer=None, before_launch=None):
+    def run_fused(self, cumulative_local_expert_recv_stats=None, out=None, use_rms_norm=True, low_latency=None, timer=None, before_launch=None, combine_urma=None):
+        combine_urma = self.combine_urma if combine_urma is None else combine_urma
         if self.clock_align is not None and before_launch is None:
             with self.clock_align.launch('MegaMoE') as (_, aligned_launch):
                 return self.run_fused(cumulative_local_expert_recv_stats, out, use_rms_norm,
-                                      low_latency, timer, before_launch=aligned_launch)
+                                      low_latency, timer, before_launch=aligned_launch, combine_urma=combine_urma)
         if timer is not None:
             timer.zero_()
         out = self.y if out is None else out
@@ -197,7 +200,7 @@ class MegaMoECase:
             shared_l2_weights=self.transformed_shared_l2_weights,
             cumulative_local_expert_recv_stats=cumulative_local_expert_recv_stats, activation_clamp=self.activation_clamp,
             rms_weight=rms_weight, rms_eps=self.rms_eps if rms_weight is not None else None,
-            low_latency=low_latency, timer=timer, before_launch=before_launch)
+            low_latency=low_latency, timer=timer, before_launch=before_launch, combine_urma=combine_urma)
         return out
 
     def run_baseline(self, synchronize_compile=False):
@@ -271,7 +274,12 @@ def check_correctness(case, num_runs, low_latency=None):
         case.create_inputs(case.y.size(0), seed_offset=seed_offset)
         case.y.fill_(float('nan'))
         output = case.run_fused(stats, low_latency=low_latency)
+        actual_urma_rows = case.urma_rows.sum().item() if case.combine_urma else None
         if seed_offset not in references:
+            if case.combine_urma:
+                mte_output = case.run_fused(out=torch.full_like(output, float('nan')),
+                                            low_latency=low_latency, combine_urma=False)
+                assert torch.equal(mte_output.view(torch.int16), output.view(torch.int16)), 'URMA Combine differs from MTE Combine'
             if case.rms_weight is not None:
                 unnormalized = case.run_fused(out=torch.full_like(output, float('nan')), use_rms_norm=False,
                                               low_latency=low_latency)
@@ -295,14 +303,25 @@ def check_correctness(case, num_runs, low_latency=None):
             topk_idx = case.topk_idx.cpu().flatten()
             topk_idx = topk_idx[(topk_idx >= 0) & (topk_idx < buffer.num_experts)]
             recv_counts = torch.bincount(topk_idx, minlength=buffer.num_experts).to(device=output.device, dtype=torch.int32)
+            expected_urma_rows = None
+            if case.combine_urma:
+                num_ranks, rank = buffer.group.size(), buffer.group.rank()
+                experts_per_rank = buffer.num_experts // num_ranks
+                expert_ranks = torch.arange(buffer.num_experts, device=output.device) // experts_per_rank
+                urma_counts = recv_counts.masked_fill(expert_ranks // 8 == rank // 8, 0)
+                dist.all_reduce(urma_counts, group=buffer.group)
+                expected_urma_rows = urma_counts.reshape(num_ranks, -1)[rank].sum().item()
             dist.all_reduce(recv_counts, group=buffer.group)
             recv_counts = recv_counts.reshape(buffer.group.size(), -1)[buffer.group.rank()]
-            references[seed_offset] = output.view(torch.int16).clone(), recv_counts
+            references[seed_offset] = output.view(torch.int16).clone(), recv_counts, expected_urma_rows
 
-        expected_bits, recv_counts = references[seed_offset]
+        expected_bits, recv_counts, expected_urma_rows = references[seed_offset]
         expected_stats += recv_counts
         assert torch.equal(output.view(torch.int16), expected_bits), f'output differs in run {run_idx + 1}'
         assert torch.equal(stats, expected_stats), 'cumulative expert counts differ'
+        if case.combine_urma:
+            assert actual_urma_rows == expected_urma_rows, (
+                f'rank {buffer.group.rank()}: sent {actual_urma_rows} URMA rows, expected {expected_urma_rows}')
 
 
 def sync_before_forward(group):
@@ -386,7 +405,7 @@ def test(local_rank, args):
         case = MegaMoECase(group, hidden, intermediate_hidden, num_experts, num_topk, num_max_tokens, shared,
                            activation_clamp=clamp, with_baseline=not args.skip_baseline and num_ranks > 1,
                            base=base, routing=args.routing, rms_norm=args.rms_norm, rms_eps=args.rms_eps,
-                           out_dtype=getattr(torch, args.out_dtype))
+                           out_dtype=getattr(torch, args.out_dtype), combine_urma=args.combine_urma)
         def prepare(num_tokens):
             case.buffer.destroy()
             case.buffer = deep_gemm.SymmBuffer(
@@ -401,6 +420,8 @@ def test(local_rank, args):
                 for config in configs[local_rank::args.num_processes]:
                     prepare(config[3])
                     case.run_fused(low_latency=args.low_latency)
+                    if args.combine_urma and not args.skip_correctness:
+                        case.run_fused(low_latency=args.low_latency, combine_urma=False)
                     if timer is not None:
                         # Compile timer-on before any rank enters the collective kernel.
                         case.run_fused(low_latency=args.low_latency, timer=timer)
@@ -416,8 +437,9 @@ def test(local_rank, args):
             for _, _, _, num_tokens, _, _, _ in configs:
                 case_idx += 1
                 routing_tag = f' | routing={args.routing}' if args.routing != 'uniform' else ''
+                backend_tag = ' | combine=URMA' if args.combine_urma else ''
                 config = (f'[{case_idx:>{case_width}}/{len(args.configs)}] H/I={hidden:4}/{intermediate_hidden:4} | E={num_experts:3} | '
-                          f'topk={num_topk:2} | shared={shared} | tokens={num_tokens:5} | RMSNorm={args.rms_norm}{routing_tag}')
+                          f'topk={num_topk:2} | shared={shared} | tokens={num_tokens:5} | RMSNorm={args.rms_norm}{routing_tag}{backend_tag}')
                 if local_rank == 0:
                     print(f'{config} | ', end='', flush=True)
                 prepare(num_tokens)
@@ -505,6 +527,7 @@ if __name__ == '__main__':
                         help='routing distribution: uniform (default), skew, or exact balanced routing')
     parser.add_argument('--low-latency', choices=('auto', '0', '1'), default='1',
                         help='default: low-latency path; use auto or 0 for other paths')
+    parser.add_argument('--combine-urma', action='store_true', help='EP32/EP64: same-server MTE and cross-server 2-port/6-port Combine')
     parser.add_argument('--num-correctness-tests', type=int, default=10, help='repeated runs across two inputs; 0 skips correctness')
     parser.add_argument('--skip-correctness', action='store_true')
     parser.add_argument('--skip-prof', action='store_true')
@@ -524,10 +547,12 @@ if __name__ == '__main__':
     if args.measure_timer and args.timer_dir is None and args.samples_dir is None:
         parser.error('--measure-timer requires --timer-dir or --samples-dir')
     args.low_latency = None if args.low_latency == 'auto' else args.low_latency == '1'
+    if args.combine_urma and args.low_latency is not True:
+        parser.error('--combine-urma requires --low-latency 1')
     if args.rms_norm and args.rms_eps is None:
         parser.error('--rms-eps is required when --rms-norm=1')
 
-    args.skip_correctness |= args.num_correctness_tests == 0 or ((args.skip_baseline or args.num_processes == 1) and not args.rms_norm)
+    args.skip_correctness |= args.num_correctness_tests == 0 or ((args.skip_baseline or args.num_processes == 1) and not args.rms_norm and not args.combine_urma)
     hidden, intermediate_hidden = args.hidden, args.intermediate_hidden
     num_shapes = max(len(hidden), len(intermediate_hidden))
     assert len(hidden) in (1, num_shapes) and len(intermediate_hidden) in (1, num_shapes), \

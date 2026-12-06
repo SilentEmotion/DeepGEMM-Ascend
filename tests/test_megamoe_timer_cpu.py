@@ -96,7 +96,7 @@ class TimerTests(unittest.TestCase):
         source = Path(__file__).with_name('test_mega_moe.py').read_text(encoding='utf-8')
         cls = next(n for n in ast.parse(source).body if isinstance(n, ast.ClassDef) and n.name == 'MegaMoECase')
         method = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == 'run_fused')
-        events = []
+        events, backends = [], []
         class Clock:
             @contextmanager
             def launch(self, _operation):
@@ -104,12 +104,13 @@ class TimerTests(unittest.TestCase):
                 yield {}, lambda: events.append('sleep')
                 events.append('validated')
         def native(*_args, **kwargs):
+            backends.append(kwargs['combine_urma'])
             if kwargs['before_launch'] is not None:
                 kwargs['before_launch']()
             events.append('kernel')
         scope = dict(deep_gemm=SimpleNamespace(fp8_fp4_mega_moe=native))
         exec(compile(ast.Module(body=[method], type_ignores=[]), 'run_fused', 'exec'), scope)
-        case = SimpleNamespace(clock_align=Clock(), y=object(), rms_weight=None, rms_eps=None,
+        case = SimpleNamespace(clock_align=Clock(), combine_urma=False, y=object(), rms_weight=None, rms_eps=None,
                                transformed_l1_weights=None, transformed_l2_weights=None,
                                transformed_shared_l1_weights=None, transformed_shared_l2_weights=None,
                                buffer=None, activation_clamp=10)
@@ -124,6 +125,11 @@ class TimerTests(unittest.TestCase):
         case.clock_align = None
         case.run_fused()
         self.assertEqual(events, ['kernel'])
+        case.clock_align = Clock()
+        case.combine_urma = True
+        case.run_fused()
+        case.run_fused(combine_urma=False)
+        self.assertEqual(backends, [False, False, False, True, False])
 
     def test_clock_offset_uses_minimum_valid_rtt(self):
         source = TIMER_MODULE.with_name('clock_align.py').read_text(encoding='utf-8')

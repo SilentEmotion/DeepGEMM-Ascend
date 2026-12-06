@@ -1,6 +1,7 @@
 #pragma once
 
 #include <deep_gemm/ascend.hpp>
+#include <deep_gemm/comm/combine_qp_layout.hpp>
 #include <hcomm/hcomm.h>
 #include <utils/debug/asc_assert.h>
 
@@ -32,25 +33,26 @@ struct Jetty {
 
     __ubuf__ State<kNumRanks>* state;
     __ubuf__ uint64_t* wqe_stages;
-    uint32_t rank_idx;
+    uint32_t rank_idx, event_offset = 0;
     uint32_t stage_idx = 0, stage_head = 0;
     uint32_t num_written_wqes = 0;
     bool has_nop = false;
 
     // Prime stage credits without touching UB; initialize contents separately.
-    __aicore__ Jetty(__ubuf__ State<kNumRanks>* state, __ubuf__ uint64_t* wqe_stages, uint32_t rank_idx):
-        state(state), wqe_stages(wqe_stages), rank_idx(rank_idx) {
+    __aicore__ Jetty(__ubuf__ State<kNumRanks>* state, __ubuf__ uint64_t* wqe_stages, uint32_t rank_idx,
+                     uint32_t lane = 0):
+        state(state), wqe_stages(wqe_stages), rank_idx(rank_idx), event_offset(lane * kNumWQEStages) {
         if constexpr (kNumRanks > 1)
-            notify<PIPE_MTE3, PIPE_S, kNumWQEStages>(kWQEDone);
+            notify<PIPE_MTE3, PIPE_S, kNumWQEStages>(kWQEDone, event_offset);
     }
 
     __aicore__ Jetty(__ubuf__ State<kNumRanks>* state, __ubuf__ uint64_t* wqe_stages, __gm__ void* channels,
-                     uint32_t rank_idx, uint32_t core_idx): Jetty(state, wqe_stages, rank_idx) {
-        init(channels, core_idx);
+                     uint32_t rank_idx, uint32_t core_idx, uint32_t lane): Jetty(state, wqe_stages, rank_idx, lane) {
+        init(channels, core_idx, lane);
     }
 
     // Each caller-owned stage has kNumWQEPerStage slots, with NOP in the last slot.
-    __aicore__ void init(__gm__ void* channels, uint32_t core_idx) {
+    __aicore__ void init(__gm__ void* channels, uint32_t core_idx, uint32_t lane) {
         if constexpr (kNumRanks == 1) {
             state->head = state->committed_head = state->start_head = 0;
             state->completions = state->completed = 0;
@@ -66,7 +68,9 @@ struct Jetty {
         }
         assert(channels != nullptr);
         const auto table = static_cast<__gm__ uint64_t*>(channels);
-        const auto channel = reinterpret_cast<__gm__ AscendC::ChannelEntity*>(asc_load_dev(table + core_idx));
+        constexpr uint32_t channels_per_lane = combine_channels_per_lane(kNumRanks);
+        const auto channel = reinterpret_cast<__gm__ AscendC::ChannelEntity*>(
+            asc_load_dev(table + combine_channel(core_idx, lane, kNumRanks)));
         assert(channel->sqNum > 0 and channel->cqNum > 0);
         const auto sq = channel->sqContextAddr[AscendC::HCOMM_URMA_DEFAULT_QP_IDX].contextInfo.ubJfs;
         const auto cq = channel->cqContextAddr[AscendC::HCOMM_URMA_DEFAULT_QP_IDX].contextInfo.ubJfc;
@@ -89,10 +93,11 @@ struct Jetty {
         state->completed = asc_load_dev(reinterpret_cast<__gm__ uint32_t*>(state->cq_tail));
 
         for (uint32_t peer_idx = 0; peer_idx < kNumRanks; ++ peer_idx) {
-            if (peer_idx == rank_idx)
+            if (combine_uses_mte(rank_idx, peer_idx))
                 continue;
             const uint32_t peer_slot = peer_idx < rank_idx ? peer_idx : peer_idx - 1;
-            const auto peer_channel = reinterpret_cast<__gm__ AscendC::ChannelEntity*>(asc_load_dev(table + peer_slot));
+            const auto peer_channel = reinterpret_cast<__gm__ AscendC::ChannelEntity*>(
+                asc_load_dev(table + static_cast<uint64_t>(lane) * channels_per_lane + peer_slot));
             assert(peer_channel->remoteBufferNum == 1);
             const auto remote = peer_channel->remoteBufferAddr[0].bufferInfo.rma;
             const auto context = peer_channel->sqContextAddr[AscendC::HCOMM_URMA_DEFAULT_QP_IDX].contextInfo.ubJfs;
@@ -113,14 +118,15 @@ struct Jetty {
     // Acquire the stage before filling WRITEs from its first slot.
     __aicore__ void begin_stage(uint32_t head) {
         if constexpr (kNumRanks > 1)
-            wait<PIPE_MTE3, PIPE_S>(kWQEDone, stage_idx);
+            wait<PIPE_MTE3, PIPE_S>(kWQEDone, event_offset + stage_idx);
         stage_head = head;
         num_written_wqes = 0;
         has_nop = false;
     }
 
+    // Match the BASE Scalar path: one payload WRITE, eight UB words.
     __aicore__ uint32_t write_at(uint32_t head, uint32_t peer_idx, uint64_t dst_offset, __gm__ const void* src, uint32_t num_bytes) {
-        assert(peer_idx < kNumRanks and peer_idx != rank_idx);
+        assert(peer_idx < kNumRanks and not combine_uses_mte(rank_idx, peer_idx));
         assert(head - state->start_head < state->sq_depth - 4);
         const auto& peer = state->peers[peer_idx];
         assert(dst_offset <= peer.size and num_bytes <= peer.size - dst_offset);
@@ -128,7 +134,6 @@ struct Jetty {
         const uint32_t slot_idx = head & (state->sq_depth - 1);
         const uint64_t owner = static_cast<uint64_t>((head & state->sq_depth) == 0) << 31;
         wqe[0] = kWriteHeader | owner | slot_idx;
-        // Words 1..7: token, EID[0..1], token value, destination, byte count, source
         wqe[1] = peer.tp_token;
         wqe[2] = peer.eid[0];
         wqe[3] = peer.eid[1];
@@ -136,7 +141,7 @@ struct Jetty {
         wqe[5] = peer.base + dst_offset;
         wqe[6] = num_bytes;
         wqe[7] = reinterpret_cast<uint64_t>(src);
-        ++ num_written_wqes;
+        ++num_written_wqes;
         return head + 1;
     }
 
@@ -164,12 +169,22 @@ struct Jetty {
         return head + 1;
     }
 
+    // Last WRITE fences prior WRITEs and produces the batch CQE itself.
+    __aicore__ void checkpoint_last_write() {
+        assert(num_written_wqes > 0 and not has_nop);
+        const auto wqe = wqe_stages +
+            (static_cast<uint64_t>(stage_idx) * kNumWQEPerStage + num_written_wqes - 1) *
+            kNumWQEBBBytes / sizeof(uint64_t);
+        wqe[0] |= (4ULL << 16) | (1ULL << 19) | (1ULL << 21);
+        ++state->completions;
+    }
+
     // Copy WRITEs across at most one SQ wrap, then copy the optional NOP separately.
     __aicore__ void flush_stage() {
         const uint32_t num_wqes = num_written_wqes + has_nop;
         if (num_wqes == 0) {
             if constexpr (kNumRanks > 1)
-                notify<PIPE_MTE3, PIPE_S>(kWQEDone, stage_idx);
+                notify<PIPE_MTE3, PIPE_S>(kWQEDone, event_offset + stage_idx);
             return;
         }
         assert(num_wqes <= state->sq_depth);
@@ -194,7 +209,7 @@ struct Jetty {
                                 src + (kNumWQEPerStage - 1) * kNumWQEBBBytes, 1, kNumWQEBBBytes,
                                 static_cast<asc_store_l2_cache_mode>(12), kNumWQEBBBytes, kNumWQEBBBytes);
         }
-        notify<PIPE_MTE3, PIPE_S>(kWQEDone, stage_idx);
+        notify<PIPE_MTE3, PIPE_S>(kWQEDone, event_offset + stage_idx);
         stage_idx = (stage_idx + 1) % kNumWQEStages;
         num_written_wqes = 0;
         has_nop = false;

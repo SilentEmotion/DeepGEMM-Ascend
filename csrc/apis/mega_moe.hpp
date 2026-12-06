@@ -49,20 +49,33 @@ struct SymmBuffer {
     torch::Tensor buffer;
     torch::Tensor buffer_offsets;
     std::vector<int64_t> buffer_ptrs;
+    std::shared_ptr<HCCLSymmetricBuffer> allocation;
+    torch::Tensor combine_urma_rows;
 
     SymmBuffer(uint32_t rank_idx, uint32_t num_ranks, const std::string& hccl_group_name, int64_t num_bytes) {
         DJ_HOST_ASSERT(num_bytes > 0 and num_ranks > 0 and rank_idx < num_ranks);
-        auto allocation = HCCLSymmetricBuffer::acquire(hccl_group_name, rank_idx, num_ranks, num_bytes);
+        allocation = HCCLSymmetricBuffer::acquire(hccl_group_name, rank_idx, num_ranks, num_bytes);
         int32_t device_idx;
         DJ_ACL_CHECK(aclrtGetDevice(&device_idx));
         const c10::Device device(c10::DeviceType::PrivateUse1, device_idx);
         buffer_ptrs.assign(allocation->peer_ptrs.begin(), allocation->peer_ptrs.end());
         buffer_offsets = torch::tensor(buffer_ptrs, torch::TensorOptions().dtype(torch::kInt64)).sub_(buffer_ptrs[rank_idx]).to(device);
-        buffer = torch::from_blob(allocation->buffer, {num_bytes}, [allocation, device, offsets = buffer_offsets](void*) {
+        buffer = torch::from_blob(allocation->buffer, {num_bytes}, [lease = allocation, device, offsets = buffer_offsets](void*) {
             // Wait for device work before the last owner returns the lease to the pool
             const c10::DeviceGuard guard(device);
             DJ_ACL_CHECK(aclrtSynchronizeDevice());
         }, torch::TensorOptions().dtype(torch::kInt8).device(device));
+    }
+
+    torch::Tensor prepare_combine_urma() {
+        DJ_HOST_ASSERT(layout::supports_combine_urma(static_cast<uint32_t>(buffer_ptrs.size())),
+                       "Combine URMA rank count is outside the workspace limits: EP{}", buffer_ptrs.size());
+        const c10::DeviceGuard guard(buffer.device());
+        if (!combine_urma_rows.defined()) {
+            allocation->init_urma(kNumAICores);
+            combine_urma_rows = torch::empty({kNumAICores}, buffer.options().dtype(torch::kInt32));
+        }
+        return combine_urma_rows;
     }
 
     layout::Workspace get_workspace(layout::Config config) {
@@ -161,7 +174,8 @@ static void fp8_fp4_mega_moe(
     const std::optional<float>& rms_eps,
     const std::optional<bool>& low_latency,
     const std::optional<torch::Tensor>& timer,
-    const std::function<void()>& before_launch
+    const std::function<void()>& before_launch,
+    bool combine_urma
 ) {
     // Config checks
     const auto [rm, rn, rk] = recipe;
@@ -178,6 +192,9 @@ static void fp8_fp4_mega_moe(
     DJ_HOST_ASSERT(shared_l1_weights_tuple_opt.has_value() == (num_shared_experts > 0) and
                    shared_l2_weights_tuple_opt.has_value() == (num_shared_experts > 0));
     const auto num_tokens = static_cast<uint32_t>(y.size(0));
+    DJ_HOST_ASSERT(!combine_urma or (layout::supports_combine_urma(num_ranks) and
+                   low_latency.value_or(false) and handle.combine_urma_rows.defined()),
+                   "Combine URMA requires EP32/EP64, prepared QPs and explicit low_latency=True");
     DJ_HOST_ASSERT(runtime->get_num_sms() == kNumAICores);
 
     // Registered allocations must remain valid until completion
@@ -243,6 +260,8 @@ static void fp8_fp4_mega_moe(
         .low_latency = low_latency,
         .timer = timer.has_value() ? timer->data_ptr<int64_t>() : nullptr,
         .before_launch = before_launch,
+        .urma_channels = combine_urma ? handle.allocation->urma->device_channels : nullptr,
+        .urma_rows = combine_urma ? handle.combine_urma_rows.data_ptr<int32_t>() : nullptr,
     });
 }
 
@@ -252,6 +271,7 @@ static void register_apis(py::module_& m) {
         .def(py::init<uint32_t, uint32_t, const std::string&, int64_t>(),
              py::arg("rank_idx"), py::arg("num_ranks"), py::arg("hccl_group_name"), py::arg("num_bytes"))
         .def_readonly("buffer", &SymmBuffer::buffer)
+        .def("prepare_combine_urma", &SymmBuffer::prepare_combine_urma)
         .def_readonly("buffer_ptrs", &SymmBuffer::buffer_ptrs);
     m.attr("_clock_align_mailbox_bytes") = sizeof(clock_align::Mailbox);
     m.attr("_clock_align_samples") = clock_align::kSamples;
@@ -294,7 +314,7 @@ static void register_apis(py::module_& m) {
           py::arg("intermediate_hidden"), py::arg("num_shared_experts"), py::arg("recipe"),
           py::arg("activation"), py::arg("activation_clamp_opt"), py::arg("fast_math"),
           py::arg("rms_weight") = py::none(), py::arg("rms_eps") = py::none(), py::arg("low_latency") = py::none(),
-          py::arg("timer") = py::none(), py::arg("before_launch") = nullptr);
+          py::arg("timer") = py::none(), py::arg("before_launch") = nullptr, py::arg("combine_urma") = false);
 }
 
 } // namespace deep_gemm::mega_moe

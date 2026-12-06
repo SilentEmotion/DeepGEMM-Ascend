@@ -80,6 +80,13 @@ class SymmBuffer:
     def expert_recv_count(self) -> torch.Tensor:
         return self._expert_recv_count
 
+    def prepare_combine_urma(self) -> torch.Tensor:
+        """Collectively prepare both Clos paths for EP32/EP64 Combine."""
+        assert self.handle is not None
+        rows = self.handle.prepare_combine_urma()
+        dist.barrier(self.group)
+        return rows
+
     @property
     def num_bytes(self) -> int:
         return self.buffer.nbytes
@@ -174,13 +181,19 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
                      *, rms_eps: float | None = None,
                      low_latency: bool | None = None,
                      timer: torch.Tensor | None = None,
-                     before_launch=None) -> None:
+                     before_launch=None,
+                     combine_urma: bool = False) -> None:
     """Combine into BF16/FP32 y, optionally applying FP32 RMSNorm with matching rms_weight.
 
     If `low_latency` is specified, all ranks in the group must pass the same value;
     `low_latency=True` requires `y.size(0) <= 4096` with unique experts per token.
     Pass a rank-local buffer from `deep_gemm.mega.timer.allocate_timer(y.device)`
     to record a pipeline trace. Keep it alive until stream completion.
+    For EP32/EP64 with eight contiguous ranks per server, prepare channels with
+    `sym_buffer.prepare_combine_urma()` and select `combine_urma=True` with
+    explicit `low_latency=True` on every rank. Same-server rows use MTE; other
+    rows use one SQ per core, with cores satisfying `core % 4 == rank % 4`
+    using the 2-port path and the remaining cores using the 6-port path.
     `before_launch` 在 JIT 编译完成之后、融合 launch 之前同步调用，
     可在当前 stream 排队 sleep-until-tick。各 rank 必须按相同顺序调用。
     """
@@ -198,5 +211,5 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
         recipe,
         activation, activation_clamp,
         fast_math,
-        rms_weight, rms_eps, low_latency, timer, before_launch
+        rms_weight, rms_eps, low_latency, timer, before_launch, combine_urma
     )
