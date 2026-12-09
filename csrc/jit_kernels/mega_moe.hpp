@@ -116,6 +116,9 @@ static void __instantiate() {{
         workspace.dispatch_urma_post_only, workspace.dispatch_urma_first_block_mte, workspace.dispatch_urma_merge_payload,
         workspace.dispatch_urma_expert_segments, workspace.dispatch_urma_interleave_pull, workspace.dispatch_urma_prioritize_epilogue,
         workspace.dispatch_urma_pack_after_recv_counts);
+    code = std::format("#define DEEP_GEMM_DISPATCH_POD_UNION {}\n", static_cast<uint32_t>(config.pod_union_sync)) + code;
+    if (args.urma_channels != nullptr and tilexr_include.empty())
+        code = std::format("#define DEEP_GEMM_COMBINE_URMA 1\n#define DEEP_GEMM_COMBINE_URMA_PORT_MODE {}\n", args.urma_port_mode) + code;
     if (args.timer != nullptr)
         code = "#define DEEP_GEMM_DISPATCH_TIMER 1\n" + code;
     deep_jit::ascend::CompilerOptions options;

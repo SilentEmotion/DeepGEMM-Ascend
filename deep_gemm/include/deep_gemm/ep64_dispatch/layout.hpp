@@ -4,8 +4,14 @@
 #include <type_traits>
 
 #include <deep_gemm/common.hpp>
+#include <deep_gemm/layout/mega_moe.hpp>
 
 namespace deep_gemm::ep64_dispatch::layout {
+
+using mega_moe::layout::PodUnionSync;
+using mega_moe::layout::PodLagPhase;
+using mega_moe::layout::get_pod_lag_limits;
+constexpr uint32_t kPodLagSchedule = mega_moe::layout::kPodLagSchedule;
 
 // Logical blocks keep the GM stride and task count independent of the MAD shape
 constexpr uint32_t BLOCK_M = 256, BLOCK_N = 256;
@@ -133,6 +139,10 @@ struct Config {
     uint32_t num_topk;
     uint32_t hidden;
     uint32_t intermediate_hidden;
+    PodUnionSync pod_union_sync = PodUnionSync::kOff;
+    const bool pod_union_phases = false;
+    const bool pod_union_fixed_m = pod_union_sync == PodUnionSync::kV5;
+    constexpr __aicore__ uint32_t get_pod_union_group_ranks() const { return num_ranks / 2; }
 
     const uint32_t shared_intermediate_hidden = num_shared_experts * intermediate_hidden;
     const uint32_t num_input_sf_pairs = hidden / MX_SF_DIVISOR;
@@ -323,6 +333,10 @@ public:
     Buffer<uint32_t> expert_recv_stats{next_offset, kNumMaxExperts};
     Buffer<uint64_t> fast_src_metadata{next_offset, static_cast<uint64_t>(kNumMaxExperts) * kNumFastSrcSlotsPerExpert, kNumBufferAlignmentBytes};
     Buffer<uint32_t> routed_m_block_count{next_offset, 1, kL2SectorBytes};
+
+    // V5 schedule is published after all source prefixes and retired with the local readers.
+    Buffer<uint32_t, kL2SectorBytes> pod_v4_schedule_ready{next_offset, config.pod_union_fixed_m ? 1u : 0u};
+    Buffer<uint32_t> pod_v4_segments{next_offset, config.pod_union_fixed_m ? num_max_progress_blocks : 0u, kL2SectorBytes};
 
     // Keep each source AIV1's ready epoch at a fixed offset across payload views.
     Buffer<uint64_t, kL2SectorBytes> dispatch_inbox_ready{

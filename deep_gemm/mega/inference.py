@@ -25,6 +25,7 @@ class SymmBuffer:
     or 'v5' for bounded Combine lag with fixed M-blocks.
     All ranks must use the same mapping and mode. Views inherit both from their base.
     EP64 callers can opt in to dispatch_urma_write with low latency and Combine MTE.
+    Flash BS1024 balanced also supports URMA Combine with union_sync='v5'.
     The default uses MTE Dispatch. A view inherits the Dispatch mode of its base.
     Data views borrow memory: keep a SymmBuffer owner alive until all accesses complete.
     Views become invalid when the last owner releases its lease, even if the views are retained
@@ -85,8 +86,11 @@ class SymmBuffer:
         if self._dispatch_urma_write:
             if group.size() != 64:
                 raise ValueError('Dispatch URMA WRITE requires EP64')
-            if port_ids is not None:
-                raise ValueError('Dispatch URMA WRITE cannot use POD Union')
+            if port_ids is not None and sync_mode != 5:
+                raise ValueError('Dispatch URMA WRITE supports only POD Union V5')
+            if sync_mode == 5 and (num_experts, num_max_tokens_per_rank, num_topk, hidden,
+                                   intermediate_hidden, num_shared_experts) != (384, 1024, 6, 5120, 2304, 1):
+                raise ValueError('Dispatch URMA V5 requires the EP64 Flash BS1024 shape')
 
         num_bytes, slice_input_buffers = _C.get_symm_buffer_size_for_mega_moe(
             group.size(), num_experts, num_max_tokens_per_rank, num_topk,
@@ -148,8 +152,8 @@ class SymmBuffer:
         ports为auto（原选择）、6或6+2；同一活动buffer不能改端口配置。
         """
         assert self.handle is not None
-        if self.dispatch_urma_write:
-            raise ValueError('Dispatch URMA WRITE requires Combine MTE')
+        if self.dispatch_urma_write and self._union_sync_mode != 5:
+            raise ValueError('Dispatch URMA WRITE requires Combine MTE unless using V5')
         if ports not in ('auto', '6', '6+2'):
             raise ValueError('URMA ports 必须是 auto、6 或 6+2')
         rows = self.handle.prepare_combine_urma([] if rank_hosts is None else rank_hosts,
@@ -272,7 +276,7 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
     Experimental EP8/16/32/64 LL calls can select `combine_urma=True` after collectively
     preparing channels on the buffer. All ranks must use the same backend.
     Buffers configured with union_port_ids require explicit low_latency=True.
-    Dispatch URMA WRITE also requires explicit low_latency=True and uses Combine MTE.
+    Dispatch URMA WRITE requires low_latency=True; Flash BS1024 balanced may use V5 URMA Combine.
     Its optional dispatch_phase_trace uses the shape returned by
     _C.get_dispatch_phase_trace_shape(record_capacity) and the torch.int64 dtype.
     `before_launch` runs after JIT compilation and immediately before the fused
@@ -287,8 +291,11 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
     if sym_buffer.dispatch_urma_write:
         if low_latency is not True:
             raise ValueError('Dispatch URMA WRITE requires low_latency=True')
-        if combine_urma:
-            raise ValueError('Dispatch URMA WRITE requires Combine MTE')
+        if sym_buffer._union_sync_mode == 5:
+            if not combine_urma or y.size(0) != 1024:
+                raise ValueError('Dispatch URMA V5 requires URMA Combine and BS1024')
+        elif combine_urma:
+            raise ValueError('Dispatch URMA WRITE requires Combine MTE unless using V5')
         if timer is not None:
             raise ValueError('Dispatch URMA WRITE uses dispatch_phase_trace in place of timer')
     elif dispatch_phase_trace is not None:

@@ -23,7 +23,8 @@ class DispatchUrmaApiTest(unittest.TestCase):
         torch.npu = SimpleNamespace(synchronize=Mock(), current_device=lambda: 0)
         dist.barrier = Mock()
         dist.all_reduce = Mock()
-        handle = SimpleNamespace(buffer=SimpleNamespace(nbytes=256), buffer_ptrs=[0] * 64)
+        handle = SimpleNamespace(buffer=SimpleNamespace(nbytes=256), buffer_ptrs=[0] * 64,
+                                 prepare_combine_urma=Mock(return_value=object()))
         self.native = package._C = SimpleNamespace(
             _mega_moe_block_n=256,
             SymmBuffer=Mock(return_value=handle),
@@ -91,6 +92,29 @@ class DispatchUrmaApiTest(unittest.TestCase):
         self.assertEqual(self.native.fp8_fp4_mega_moe.call_args.args[-6:], (timer, False, 0, None, False, None))
         with self.assertRaisesRegex(ValueError, "requires Dispatch URMA WRITE"):
             self.interface.fp8_fp4_mega_moe(object(), (), (), base, dispatch_phase_trace=object())
+
+    def test_flash_v5_dispatch_prepares_independent_combine_and_forwards_mode(self):
+        ports = [rank // 8 for rank in range(64)]
+        owner = self.make_buffer(dispatch_urma_write=True, union_sync='v5', union_port_ids=ports)
+        view = self.make_buffer(base=owner)
+        self.assertEqual(self.native.get_symm_buffer_size_for_mega_moe.call_args.args[-2:], (5, True))
+        rows = owner.prepare_combine_urma(ports)
+        self.assertIs(rows, owner.handle.prepare_combine_urma.return_value)
+        owner.handle.prepare_combine_urma.assert_called_once_with(ports, 0)
+        output = SimpleNamespace(size=lambda _: 1024)
+        self.interface.fp8_fp4_mega_moe(output, (), (), view, low_latency=True, combine_urma=True)
+        self.assertEqual(self.native.fp8_fp4_mega_moe.call_args.args[-5:], (True, 5, None, False, None))
+        self.assertIs(view.handle, owner.handle)
+        self.assertEqual(self.native.SymmBuffer.call_count, 1)
+
+    def test_dispatch_v5_rejects_partial_batch_and_mte_combine(self):
+        owner = self.make_buffer(dispatch_urma_write=True, union_sync='v5',
+                                 union_port_ids=[rank // 8 for rank in range(64)])
+        with self.assertRaisesRegex(ValueError, 'URMA Combine and BS1024'):
+            self.interface.fp8_fp4_mega_moe(self.output, (), (), owner, low_latency=True, combine_urma=True)
+        with self.assertRaisesRegex(ValueError, 'URMA Combine and BS1024'):
+            self.interface.fp8_fp4_mega_moe(SimpleNamespace(size=lambda _: 1024), (), (), owner, low_latency=True)
+        self.native.fp8_fp4_mega_moe.assert_not_called()
 
 
 if __name__ == "__main__":

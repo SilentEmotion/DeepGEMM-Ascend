@@ -57,10 +57,14 @@ static layout::Workspace get_workspace(uint32_t num_ranks, uint32_t num_experts,
 static ep64_dispatch::layout::Workspace get_dispatch_workspace(const layout::Config& config,
                                                               uint32_t num_max_progress_blocks = 0) {
     DJ_HOST_ASSERT((config.num_ranks == 16 or config.num_ranks == 2 * kNumAICores) and
-                   config.pod_union_sync == layout::PodUnionSync::kOff,
-                   "Dispatch URMA requires EP16/64 and POD Union disabled");
+                   (config.pod_union_sync == layout::PodUnionSync::kOff or
+                    (config.num_ranks == 64 and config.pod_union_sync == layout::PodUnionSync::kV5 and
+                     config.num_experts == 384 and config.num_max_tokens_per_rank == 1024 and
+                     config.num_topk == 6 and config.hidden == 5120 and config.intermediate_hidden == 2304 and
+                     config.num_shared_experts == 1)),
+                   "Dispatch URMA requires EP16/64; V5 requires EP64 Flash BS1024 balanced");
     return {{config.num_ranks, config.num_experts, config.num_shared_experts, config.num_max_tokens_per_rank,
-             config.num_topk, config.hidden, config.intermediate_hidden}, num_max_progress_blocks,
+             config.num_topk, config.hidden, config.intermediate_hidden, config.pod_union_sync}, num_max_progress_blocks,
             /*batched=*/false, /*peer_owner=*/true, /*window=*/2, /*route_cache=*/true,
             /*first_block=*/false, /*reclaim=*/false, /*direct_first_x=*/false,
             /*post_only=*/true, /*first_block_mte=*/true, /*merge_payload=*/true, /*expert_segments=*/true,
@@ -116,7 +120,8 @@ struct SymmBuffer {
     }
 
     torch::Tensor prepare_combine_urma(const std::vector<uint32_t>& rank_hosts, uint32_t port_mode = 0) {
-        DJ_HOST_ASSERT(not dispatch_urma_write, "Dispatch URMA requires MTE Combine");
+        DJ_HOST_ASSERT(not dispatch_urma_write or pod_union_sync == layout::PodUnionSync::kV5,
+                       "Dispatch URMA requires MTE Combine unless using V5");
         DJ_HOST_ASSERT(allocation != nullptr, "TileXR memory-only domains do not own native Hcomm queues");
         const auto num_ranks = static_cast<uint32_t>(buffer_ptrs.size());
         DJ_HOST_ASSERT(layout::supports_combine_urma(num_ranks), "Combine URMA does not support EP{}", num_ranks);
@@ -143,11 +148,14 @@ struct SymmBuffer {
     }
 
     ep64_dispatch::layout::Workspace get_dispatch_workspace(const layout::Config& config) {
+        DJ_HOST_ASSERT(num_max_progress_blocks == 0 or pod_union_sync == config.pod_union_sync,
+                       "Dispatch view must preserve its registered POD Union mode");
         const auto workspace = mega_moe::get_dispatch_workspace(config, num_max_progress_blocks);
         DJ_HOST_ASSERT(workspace.num_max_progress_blocks >= workspace.config.get_num_max_progress_blocks(),
                        "The view requires more progress blocks than its base reserves");
         DJ_HOST_ASSERT(buffer.nbytes() >= workspace.num_aligned_bytes);
         num_max_progress_blocks = workspace.num_max_progress_blocks;
+        pod_union_sync = config.pod_union_sync;
         return workspace;
     }
 
@@ -285,9 +293,14 @@ static void fp8_fp4_mega_moe(
     TORCH_CHECK(mode_index == 0 or (low_latency.value_or(false) and pod_union_sync == 0 and
                                    (not dispatch or handle.tilexr_channels != nullptr)),
                 "裁剪模式要求原生MTE或TileXR工作区、LL1且关闭POD Union");
-    DJ_HOST_ASSERT(not dispatch or (low_latency.value_or(false) and (not combine_urma or handle.tilexr_combine_channels != nullptr) and
-                                   pod_union_sync == 0 and (not timer.has_value() or handle.tilexr_channels != nullptr)),
-                   "Dispatch URMA requires LL1, prepared TileXR URMA or MTE Combine, no POD Union; timer needs TileXR");
+    const bool dispatch_v5 = dispatch and pod_union_sync == 5;
+    DJ_HOST_ASSERT(not dispatch_v5 or (num_ranks == 64 and y.size(0) == 1024),
+                   "Dispatch V5 requires EP64 BS1024");
+    DJ_HOST_ASSERT(not dispatch or (low_latency.value_or(false) and
+                   (dispatch_v5 ? (combine_urma and mode_index == 0 and handle.tilexr_channels == nullptr and not timer.has_value()) :
+                    (pod_union_sync == 0 and (not combine_urma or handle.tilexr_combine_channels != nullptr) and
+                     (not timer.has_value() or handle.tilexr_channels != nullptr)))),
+                   "Dispatch URMA requires MTE/TileXR Combine, or native Flash BS1024 V5 URMA Combine");
     DJ_HOST_ASSERT(dispatch or not dispatch_phase_trace.has_value(), "dispatch_phase_trace requires Dispatch URMA");
     const auto workspace = dispatch ? requested : handle.get_workspace(requested.config);
     const auto dispatch_workspace = dispatch ? std::optional{handle.get_dispatch_workspace(requested.config)} : std::nullopt;

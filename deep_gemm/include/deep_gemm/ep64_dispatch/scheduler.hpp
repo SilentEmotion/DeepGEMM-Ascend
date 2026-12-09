@@ -2,6 +2,7 @@
 
 #include <deep_gemm/ascend.hpp>
 #include <deep_gemm/ep64_dispatch/layout.hpp>
+#include <deep_gemm/scheduler/mega_moe.hpp>
 
 namespace deep_gemm::ep64_dispatch::sched {
 
@@ -10,11 +11,13 @@ enum class BlockPhase : uint32_t {kNone, kLinear1, kLinear2, kSharedLinear1, kSh
 
 struct LinearTaskState {
     uint32_t task_base[static_cast<uint32_t>(BlockPhase::kDone) - 1]{};  // BlockPhase order: routed Linear1/2, then shared Linear1/2
+    mega_moe::sched::LinearTaskState pod;
 };
 
 // Map logical M-blocks to nonempty local experts
 template <const auto& kWorkspace, bool kLowLatency>
-struct ExpertCursor {
+struct PlainExpertCursor {
+    uint32_t rank_idx = 0;
     uint32_t pool_block_end = 0;  // Exclusive M-block end
     uint32_t local_expert_idx = ~uint32_t{0};  // First increment wraps to expert 0
     uint32_t num_expert_tokens = 0;
@@ -51,12 +54,23 @@ struct ExpertCursor {
     }
 };
 
+template <const auto& kWorkspace, bool kLowLatency>
+using ExpertCursor = std::conditional_t<kWorkspace.config.pod_union_fixed_m,
+    mega_moe::sched::ExpertCursor<kWorkspace, kLowLatency>, PlainExpertCursor<kWorkspace, kLowLatency>>;
+
 // Replay the same routed task order on AIC and AIVs
 // Set block_phase to kNone when routed metadata is pending, or kDone when all tasks are exhausted
 template <const auto& kWorkspace, bool kLowLatency>
 __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t num_routed_m_blocks,
                                             LinearTaskState& state, uint32_t core_idx,
-                                            BlockPhase& block_phase, bool metadata_ready = true) {
+                                            BlockPhase& block_phase, bool metadata_ready = true, __gm__ uint8_t* buffer = nullptr) {
+    if constexpr (kWorkspace.config.pod_union_fixed_m) {
+        mega_moe::sched::BlockPhase phase;
+        const auto task = mega_moe::sched::take_linear_task<kWorkspace, kLowLatency>(
+            num_shared_tokens, num_routed_m_blocks, state.pod, core_idx, phase, metadata_ready, 0, buffer);
+        block_phase = static_cast<BlockPhase>(phase);
+        return task;
+    }
     constexpr auto& kConfig = kWorkspace.config;
     constexpr uint32_t num_local_n_blocks[]{
         kConfig.get_num_linear1_n_blocks() / kNumLocalityDomains,
