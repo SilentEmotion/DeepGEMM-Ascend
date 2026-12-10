@@ -1,10 +1,9 @@
 #pragma once
 // Copyright (c) 2026, DeepGEMM Ascend contributors.
-// PR2 Combine批次接口的TileXR队列适配；每个AIV独占从描述符基址起的一个QP。
-// 与Dispatch使用不同QP，WQE经MTE3发布；当前适配选择逐行CQE及按完成数回收。
+// Combine 批次接口的 TileXR 队列适配；与 Dispatch 共用目的 rank 路由表。
+// WQE 经 MTE3 发布，逐行请求 CQE 并按完成数回收。
 #include <deep_gemm/ascend.hpp>
-#include <deep_gemm/ep64_dispatch/tilexr_channel.hpp>
-#include <tilexr/comm/udma/device/api.h>
+#include <deep_gemm/ep64_dispatch/tilexr_queue.hpp>
 
 namespace deep_gemm::ep64_dispatch::tilexr_combine {
 constexpr uint32_t kWqeBytes = 64, kBatchRows = 64;
