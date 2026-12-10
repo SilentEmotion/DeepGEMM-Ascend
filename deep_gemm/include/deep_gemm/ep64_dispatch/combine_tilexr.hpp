@@ -51,13 +51,13 @@ public:
         assert(num_written_wqes < kBatchRows);
         auto wqe = scratch_ + num_written_wqes * kWqeBytes;
         TileXR::UDMAClearWqeScratch(wqe, kWqeBytes);
-        const auto descriptor = peers_[peer];
-        info_ = reinterpret_cast<__gm__ TileXR::UDMAInfo*>(descriptor.info);
-        peer_ = descriptor.peer;
-        qp_ = descriptor.qp;
+        const auto descriptor = &peers_[peer];
+        info_ = reinterpret_cast<__gm__ TileXR::UDMAInfo*>(descriptor->info);
+        peer_ = descriptor->peer;
+        qp_ = descriptor->qp;
         queue_ = unified_wq(info_, peer_, qp_);
         TileXR::UDMAFillSqeCtx<TileXR::UDMAOpcode::WRITE>(reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(wqe),
-            reinterpret_cast<__gm__ uint8_t*>(descriptor.remote_base + offset),
+            reinterpret_cast<__gm__ uint8_t*>(descriptor->remote_base + offset),
             unified_remote_mem(info_, peer_, qp_), head, TileXR::TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION);
         TileXR::UDMAFillSgeCtx(reinterpret_cast<__ubuf__ TileXR::UDMASgeCtx*>(wqe + sizeof(TileXR::UDMASqeCtx)),
             bytes, reinterpret_cast<__gm__ uint8_t*>(const_cast<__gm__ void*>(src)), queue_->localTokenId);

@@ -19,7 +19,7 @@ class TokenWriter {
         const auto d = descriptor(channel);
         asc_sync_data_barrier(DSB_DDR);
         asc_store_dev(reinterpret_cast<__gm__ uint64_t*>(d->remote_base + dst),
-                      asc_load_dev(value));
+                      asc_load_dev(const_cast<__gm__ uint64_t*>(value)));
     }
     __aicore__ int32_t post(uint64_t channel, uint64_t offset, __gm__ const void* source, uint64_t bytes) {
         if (scratch_ == nullptr or channel == 0 or source == nullptr) return -1;
