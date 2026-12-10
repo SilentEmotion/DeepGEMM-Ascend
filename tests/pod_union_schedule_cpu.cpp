@@ -142,7 +142,7 @@ static void test_v4_original_block_sizes(uint32_t bs, bool skew) {
             const uint32_t begin = layout::get_expert_block_rows(total, blocks, block).begin;
             const uint32_t end = layout::get_expert_block_rows(total, blocks, block).end;
             if (not skew)
-                expected.push_back(bs < 512 ? layout::kPodUnionMixed : first ^ (block >= blocks / 2));
+                expected.push_back(bs < 2 * layout::BLOCK_M ? layout::kPodUnionMixed : first ^ (block >= blocks / 2));
             else
                 expected.push_back(layout::get_pod_union_traffic({begin, end}, first ? total - own_rows : own_rows, first));
         }
@@ -183,7 +183,8 @@ static void test_v4_original_block_sizes(uint32_t bs, bool skew) {
 }
 
 static void test_v5_lag() {
-    constexpr uint32_t split = 12, total = 24;
+    constexpr uint32_t blocks_per_expert = 512 / layout::BLOCK_M;
+    constexpr uint32_t split = kLocalExperts * blocks_per_expert, total = 2 * split;
     std::vector<uint8_t> gm(kV5Workspace.expert_src_m_stride.offset);
     *kV5Workspace.pod_v4_schedule_ready.get_ptr(gm.data()) = layout::kPodLagSchedule;
     for (uint32_t expert = 0; expert < kLocalExperts; ++expert) {
@@ -198,7 +199,7 @@ static void test_v5_lag() {
         sched::ExpertCursor<kV5Workspace, true> cursor{.rank_idx = rank};
         for (uint32_t block = 0; block < total; ++block) {
             assert(cursor.advance_to(gm.data(), block) == layout::BLOCK_M);
-            assert(cursor.local_expert_idx == block / 2 % kLocalExperts);
+            assert(cursor.local_expert_idx == block / blocks_per_expert % kLocalExperts);
             assert(cursor.first_src_rank == ((rank / 32) ^ (block / split)) * 32);
         }
     }

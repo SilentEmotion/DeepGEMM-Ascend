@@ -19,6 +19,8 @@ class MeasurementContract(unittest.TestCase):
         torch = ModuleType('torch')
         torch.distributed = ModuleType('torch.distributed')
         deep_gemm = ModuleType('deep_gemm')
+        deep_gemm._C = SimpleNamespace(_mega_moe_block_m=128,
+            _mega_moe_store_block_m=64, _mega_moe_block_k=256)
         timer = ModuleType('deep_gemm.mega.timer')
         timer.allocate_timer = lambda device: temporary
         launches = []
@@ -42,6 +44,7 @@ class MeasurementContract(unittest.TestCase):
         self.assertIsNone(timing.timer)
         self.assertFalse(result['measurement']['timer'])
         self.assertIsNone(result['timer'])
+        self.assertEqual((result['block_m'], result['store_block_m'], result['block_k']), (128, 64, 256))
 
     def test_native_ready_excludes_first_jit_from_clock_and_event(self):
         operations = []

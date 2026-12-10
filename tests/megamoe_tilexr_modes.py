@@ -27,9 +27,10 @@ def run_mode(domain, group, args, config, weights, shared_weights, tokens, phase
     control = domain.control
     validate_routed = run_gmm and not run_combine
     state = deep_gemm._C._tilexr_stage_views(domain.handle, e, capacity, k, h, i, shared)
+    block_m = state['block_m']
     inputs = domain.slice_inputs(domain.handle)
     rank, world = group.rank(), group.size()
-    shared_blocks = (tokens + 255) // 256 if shared else 0
+    shared_blocks = (tokens + block_m - 1) // block_m if shared else 0
 
     def launch(which, output, stats, urma, before=None):
         deep_gemm._C.fp8_fp4_mega_moe(output, *weights, *shared_weights, stats, domain.handle,
@@ -51,7 +52,7 @@ def run_mode(domain, group, args, config, weights, shared_weights, tokens, phase
             launch('full', reference, torch.zeros(e // world, dtype=torch.int32, device='npu'), use_urma)
             torch.npu.synchronize()
             counts = state['prefixes'][:, world - 1].cpu().tolist()
-            blocks = sum((count + 255) // 256 for count in counts)
+            blocks = sum((count + block_m - 1) // block_m for count in counts)
             overflow = torch.tensor([int(blocks > state['ring_blocks'])], dtype=torch.int32)
             control.all_reduce(overflow, 'max')
             if overflow.item():
@@ -61,11 +62,11 @@ def run_mode(domain, group, args, config, weights, shared_weights, tokens, phase
             valid_rows = []
             block_base = 0
             for count in counts:
-                nblocks, fracs = (count + 255) // 256, (count + 15) // 16
+                nblocks, fracs = (count + block_m - 1) // block_m, (count + 15) // 16
                 remaining = count
                 for block in range(nblocks):
                     rows = min(remaining, (fracs // nblocks + int(block < fracs % nblocks)) * 16)
-                    valid_rows.extend(range((block_base + block) * 256, (block_base + block) * 256 + rows))
+                    valid_rows.extend(range((block_base + block) * block_m, (block_base + block) * block_m + rows))
                     remaining -= rows
                 block_base += nblocks
             indices = torch.tensor(valid_rows, dtype=torch.int64)

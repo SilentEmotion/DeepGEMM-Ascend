@@ -8,7 +8,8 @@
 namespace deep_gemm::ep64_dispatch::layout {
 
 // Logical blocks keep the GM stride and task count independent of the MAD shape
-constexpr uint32_t BLOCK_M = 256, BLOCK_N = 256;
+constexpr uint32_t BLOCK_M = 128, BLOCK_N = 256, BLOCK_K = 256;
+constexpr uint32_t kNumEpilogueStages = 2;
 constexpr uint32_t kNumCompletionMBlocks = 16;
 constexpr uint32_t kNumProgressShards = 4;
 constexpr uint8_t kMetadataPrefixesReady = 1, kMetadataComplete = 2;
@@ -64,8 +65,9 @@ constexpr __aicore__ uint64_t dispatch_expert_segment_bytes(uint32_t hidden, uin
 // Packed count: arrivals [31:24], value [23:0]
 constexpr uint32_t kCountArrivalBit = 1u << 24;
 constexpr uint32_t kCountValueMask = kCountArrivalBit - 1;
+// Keep token capacity independent of M-block and completion-window sizes.
 // Fast-metadata slots assume unique experts per token and num_tokens <= kNumFastSrcSlotsPerExpert
-constexpr uint32_t kRecordArrivalBit = 1u << 31, kNumFastSrcSlotsPerExpert = kNumCompletionMBlocks * BLOCK_M;
+constexpr uint32_t kRecordArrivalBit = 1u << 31, kNumFastSrcSlotsPerExpert = 4096;
 
 constexpr uint32_t kDispatchExpertChunkRows = 16;
 constexpr uint32_t kDispatchExpertChunkStampBits = 18;

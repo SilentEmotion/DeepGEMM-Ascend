@@ -48,7 +48,10 @@ class TileXRTiming:
         replay = {} if args.op_mode != 'full' else None
         case = f'case{index:03d}_bs{self.tokens}'
         result = dict(clock_align=bool(self.domain.clock), clock_alignment=self.alignments,
-                      timer=None, phase_trace=None, measurement=None)
+                      timer=None, phase_trace=None, measurement=None,
+                      block_m=deep_gemm._C._mega_moe_block_m,
+                      store_block_m=deep_gemm._C._mega_moe_store_block_m,
+                      block_k=deep_gemm._C._mega_moe_block_k)
         want_phase = args.dispatch_phase_dir is not None
         project_native_phase = want_phase and not args.dispatch_urma_write
         phase = (torch.zeros(deep_gemm._C.get_dispatch_phase_trace_shape(4096), dtype=torch.int64, device='npu')

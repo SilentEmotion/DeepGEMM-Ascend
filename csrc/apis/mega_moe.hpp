@@ -26,6 +26,12 @@
 
 namespace deep_gemm::mega_moe {
 
+// Host slicing, native kernels and URMA Dispatch must agree on logical rows.
+static_assert(layout::BLOCK_M == ep64_dispatch::layout::BLOCK_M);
+static_assert(layout::BLOCK_K == ep64_dispatch::layout::BLOCK_K);
+static_assert(layout::kNumEpilogueStages == ep64_dispatch::layout::kNumEpilogueStages);
+static_assert(layout::kNumFastSrcSlotsPerExpert == ep64_dispatch::layout::kNumFastSrcSlotsPerExpert);
+
 namespace py = pybind11;
 
 static layout::Workspace get_workspace(uint32_t num_ranks, uint32_t num_experts,
@@ -436,7 +442,10 @@ static void fp8_fp4_mega_moe(
 }
 
 static void register_apis(py::module_& m) {
+    m.attr("_mega_moe_block_m") = layout::BLOCK_M;
     m.attr("_mega_moe_block_n") = layout::BLOCK_N;
+    m.attr("_mega_moe_block_k") = layout::BLOCK_K;
+    m.attr("_mega_moe_store_block_m") = layout::BLOCK_M / layout::kNumEpilogueStages;
     m.def("_tilexr_dispatch_domain", &deep_gemm::tilexr_dispatch_domain);
     m.def("_tilexr_mte_domain", &deep_gemm::tilexr_mte_domain);
     m.def("_tilexr_dispatch_buffer", [](uint32_t rank, const std::vector<int64_t>& peers, int64_t bytes,
@@ -514,6 +523,7 @@ static void register_apis(py::module_& m) {
         const auto& b = handle.buffer;
         const auto views_for = [&](const auto& w) {
         py::dict views;
+        views["block_m"] = layout::BLOCK_M;
         views["prefixes"] = slice_buffer(b, w.expert_src_m_end.offset,
             {experts / ranks, w.config.src_m_end_gm_stride}, torch::kInt32);
         views["count"] = slice_buffer(b, w.routed_m_block_count.offset, {1}, torch::kInt32);

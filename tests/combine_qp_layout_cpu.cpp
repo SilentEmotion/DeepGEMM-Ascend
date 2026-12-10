@@ -1,4 +1,5 @@
 #include <deep_gemm/comm/combine_qp_layout.hpp>
+#include <deep_gemm/layout/mega_moe.hpp>
 
 #include <array>
 #include <cassert>
@@ -48,10 +49,10 @@ static void test_balanced_rows(uint32_t world, uint32_t tokens, uint32_t mode = 
         ++stride;
     for (uint32_t rank = 0; rank < world; ++rank) {
         std::array<std::array<uint32_t, 2>, 64> sent{};
-        for (uint32_t begin = 0; begin < expert_rows; begin += 256) {
-            std::array<uint32_t, 256> deliveries{};
+        for (uint32_t begin = 0; begin < expert_rows; begin += mega_moe::layout::BLOCK_M) {
+            std::array<uint32_t, mega_moe::layout::BLOCK_M> deliveries{};
             for (uint32_t core = 0; core < kNumAICores; ++core)
-                for (uint32_t row = core; row < 256; row += kNumAICores) {
+                for (uint32_t row = core; row < mega_moe::layout::BLOCK_M; row += kNumAICores) {
                     ++deliveries[row];
                     const uint32_t peer = ((begin + row) * stride % expert_rows) / source_rows;
                     if (peer / 8 != rank / 8)

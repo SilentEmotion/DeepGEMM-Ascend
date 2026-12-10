@@ -36,34 +36,34 @@ using layout::BLOCK_M;
 using layout::BLOCK_N;
 using layout::kNumCompletionMBlocks;
 
-// Fixed L1 blocks; choose the MAD shape from each task's actual rows.
+// M128 tasks keep K256 so three L1A/L1B stages and scales fit in L1.
 constexpr uint32_t kNumL0Stages = 2;
-constexpr uint32_t BLOCK_K = L0ASizeBytes / BLOCK_M;
+using layout::BLOCK_K;
 
 template <uint32_t kMadM>
 struct MMAConfig {
     static constexpr uint32_t MAD_M = kMadM;
     static constexpr uint32_t MAD_K = L0ASizeBytes / kNumL0Stages / MAD_M;
     static constexpr uint32_t MAD_N = (L0BSizeBytes / kNumL0Stages / MAD_K) < 128u ? (L0BSizeBytes / kNumL0Stages / MAD_K) : 128u;
-    static_assert(MAD_M == 128 or MAD_M == BLOCK_M);
+    static_assert(MAD_M == BLOCK_M);
     static_assert(BLOCK_K % MAD_K == 0 and BLOCK_N % MAD_N == 0);
     static_assert(MAD_M * BLOCK_N * sizeof(float) <= L0CSizeBytes);
 };
 
-// Both shapes use two 32-KiB slots per operand, so their reuse credits remain valid.
+// M128 uses two 32-KiB slots per operand with the existing reuse credits.
 constexpr PipeEvent<PIPE_MTE1, PIPE_M> kL0Full{0};
 constexpr PipeEvent<PIPE_M, PIPE_MTE1> kL0Empty{0};
 
 // AIC layout (KiB); shared and routed B occupy the same L1 region
 // Memory  Region       Offset  Stages x size
-// L1      A                 0      3 x 64
-//         routed B        192      3 x 64
-//         shared B        192      3 x 64
-//         A SF            384      4 x 16
-//         B SF            448      4 x 16
+// L1      A                 0      3 x 32
+//         routed B         96      3 x 64
+//         shared B         96      3 x 64
+//         A SF            288      4 x 18
+//         B SF            360      4 x 36
 // L0A     A                 0      2 x 32
 // L0B     B                 0      2 x 32
-// L0C     FP32 accum        0      2 x 64 (M128), 1 x 256 (M256)
+// L0C     FP32 accum        0      2 x 64 (M128)
 
 // Shared B uses A's ready/free credits on the same pipes.
 constexpr uint32_t kNumL1AStages = 3, kNumL1BStages = kNumL1AStages, kNumSFStages = 4;
@@ -86,8 +86,8 @@ constexpr PipeEvent<PIPE_V, PIPE_S> kMetadataDone{0};
 constexpr PipeEvent<PIPE_MTE2, PIPE_V> kOffsetsFull{0};
 constexpr IntraBlockEvent<0> kMetadataFull{2};
 
-// AIV1: two 128-row epilogue buffers per Linear1 M-block
-constexpr uint32_t kNumEpilogueStages = 2;
+// AIV1: two 64-row epilogue buffers per 128-row Linear1 M-block
+using layout::kNumEpilogueStages;
 constexpr uint32_t STORE_BLOCK_M = BLOCK_M / kNumEpilogueStages;
 constexpr PipeEvent<PIPE_MTE2, PIPE_V> kTopkFull{1};
 constexpr PipeEvent<PIPE_V, PIPE_MTE2> kTopkEmpty{0};
@@ -443,7 +443,7 @@ __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ rmsno
     constexpr auto& kConfig = kWorkspace.config;
 
     constexpr uint32_t FRAC_K = get_frac_k<uint8_t>();
-    constexpr l1_ptr<float8_e4m3_t, Major::K> l1b(BLOCK_N, BLOCK_K, kNumL1AStages * L0ASizeBytes);
+    constexpr l1_ptr<float8_e4m3_t, Major::K> l1b(BLOCK_N, BLOCK_K, kNumL1AStages * BLOCK_M * BLOCK_K);
 
     // Weight staging; final reduction reuses UB after MTE3 drains
     constexpr ub_ptr<uint8_t> ub_fp4(1, L0BSizeBytes / 2);
@@ -531,7 +531,11 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
     constexpr bool kHasSharedExperts = kConfig.num_shared_experts > 0;
     constexpr l1_ptr<float8_e4m3_t, Major::K> l1a(BLOCK_M, BLOCK_K, 0);
     constexpr l1_ptr<float8_e4m3_t, Major::K> l1b(BLOCK_N, BLOCK_K, l1a.offset(kNumL1AStages));
-    constexpr uint32_t kNumSFPairsPerChunk = (L1SizeBytes - l1b.offset(kNumL1BStages)) / (kNumSFStages * (BLOCK_M + BLOCK_N) * sizeof(int16_t));
+    static_assert(l1b.addr == kNumL1AStages * BLOCK_M * BLOCK_K);
+    constexpr uint32_t kSFPairsPerKBlock = BLOCK_K / MX_SF_DIVISOR;
+    constexpr uint32_t kNumSFPairsPerChunk =
+        (L1SizeBytes - l1b.offset(kNumL1BStages)) /
+        (kNumSFStages * (BLOCK_M + BLOCK_N) * sizeof(int16_t)) / kSFPairsPerKBlock * kSFPairsPerKBlock;
     constexpr l1_ptr<int16_t> l1_sfa(BLOCK_M, kNumSFPairsPerChunk, l1b.offset(kNumL1BStages));
     constexpr l1_ptr<int16_t> l1_sfb(BLOCK_N, kNumSFPairsPerChunk, l1_sfa.offset(kNumSFStages));
     // FIX destination in AIV1 UB, matching aiv1_epilogue_comm
@@ -847,10 +851,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
                 }
             }
         };
-        if (valid_m <= 128)
-            compute.template operator()<128>();
-        else
-            compute.template operator()<BLOCK_M>();
+        compute.template operator()<BLOCK_M>();
 
         const auto issue_event = is_shared ?
             (is_linear1 ? PhaseEvent::SharedGmm1Issue : PhaseEvent::SharedGmm2Issue) :

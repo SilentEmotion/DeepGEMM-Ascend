@@ -45,21 +45,21 @@ class NoDispatchTests(unittest.TestCase):
         self.assertEqual(events, [])
 
     def test_each_expert_has_its_own_tail_block(self):
-        self.assertEqual(replay.replay_block_count([1, 255, 256, 257, 0], 5), 5)
+        self.assertEqual(replay.replay_block_count([1, 127, 128, 129, 0], 5, 128), 5)
 
     def test_empty_rank_has_no_routed_blocks(self):
-        self.assertEqual(replay.replay_block_count([0] * 24, 48), 0)
+        self.assertEqual(replay.replay_block_count([0] * 24, 48, 128), 0)
 
     def test_exact_capacity_and_overflow(self):
-        self.assertEqual(replay.replay_block_count([256] * 48, 48), 48)
+        self.assertEqual(replay.replay_block_count([128] * 48, 48, 128), 48)
         with self.assertRaisesRegex(ValueError, 'blocks=49.*capacity=48'):
-            replay.replay_block_count([256] * 49, 48)
+            replay.replay_block_count([128] * 49, 48, 128)
 
     def test_default_ep16_to_ep64_balanced_shapes_fit(self):
         for ranks in (16, 32, 64):
             for tokens in (32, 64, 128, 256, 512, 1024):
                 counts = [tokens * 6 * ranks // 384] * (384 // ranks)
-                self.assertLessEqual(replay.replay_block_count(counts, 48), 48)
+                self.assertLessEqual(replay.replay_block_count(counts, 48, 128), 48)
 
 
 if __name__ == '__main__':
