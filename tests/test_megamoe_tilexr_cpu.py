@@ -18,10 +18,10 @@ from megamoe_tilexr import check_install, verify_dispatch_modes, dispatch_combin
 
 class TileXRContract(unittest.TestCase):
     def test_supported_topologies_and_transport_are_checked_before_domain_init(self):
-        for world, urma in ((8, False), (16, False), (16, True), (64, False), (64, True)):
+        for world, urma in ((8, False), (16, False), (16, True), (32, False), (32, True), (64, False), (64, True)):
             with self.subTest(world=world, urma=urma):
                 validate_topology(world, 8, urma)
-        for world, local_ranks, urma in ((8, 8, True), (32, 8, False), (16, 4, False), (0, 8, False)):
+        for world, local_ranks, urma in ((8, 8, True), (24, 8, False), (16, 4, False), (0, 8, False)):
             with self.subTest(world=world, local_ranks=local_ranks, urma=urma):
                 with self.assertRaises(ValueError):
                     validate_topology(world, local_ranks, urma)

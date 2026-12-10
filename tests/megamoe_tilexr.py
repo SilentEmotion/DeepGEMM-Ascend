@@ -117,10 +117,10 @@ def test(local_rank, args):
 
 def validate_topology(world, local_ranks, dispatch_urma):
     """在创建通信域之前拒绝当前kernel不支持的拓扑。"""
-    if world not in (8, 16, 64) or local_ranks != 8:
-        raise ValueError('TileXR统一阶段入口支持每机8卡的EP8/16/64')
-    if dispatch_urma and world not in (16, 64):
-        raise ValueError('TileXR URMA Dispatch支持EP16/64；单机EP8使用MTE')
+    if world not in (8, 16, 32, 64) or local_ranks != 8:
+        raise ValueError('TileXR统一阶段入口支持每机8卡的EP8/16/32/64')
+    if dispatch_urma and world not in (16, 32, 64):
+        raise ValueError('TileXR URMA Dispatch支持EP16/32/64；单机EP8使用MTE')
 
 
 def validate(args, parser):

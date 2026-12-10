@@ -1,4 +1,5 @@
 #pragma once
+// MegaMoE Host 接口：校验工作区与权重，借用 TileXR 映射并提交融合 kernel。
 
 #include <array>
 #include <cmath>
@@ -56,9 +57,9 @@ static layout::Workspace get_workspace(uint32_t num_ranks, uint32_t num_experts,
 
 static ep64_dispatch::layout::Workspace get_dispatch_workspace(const layout::Config& config,
                                                               uint32_t num_max_progress_blocks = 0) {
-    DJ_HOST_ASSERT((config.num_ranks == 16 or config.num_ranks == 2 * kNumAICores) and
+    DJ_HOST_ASSERT((config.num_ranks == 16 or config.num_ranks == 32 or config.num_ranks == 2 * kNumAICores) and
                    config.pod_union_sync == layout::PodUnionSync::kOff,
-                   "Dispatch URMA requires EP16/64 and POD Union disabled");
+                   "Dispatch URMA requires EP16/32/64 and POD Union disabled");
     return {{config.num_ranks, config.num_experts, config.num_shared_experts, config.num_max_tokens_per_rank,
              config.num_topk, config.hidden, config.intermediate_hidden}, num_max_progress_blocks,
             /*batched=*/false, /*peer_owner=*/true, /*window=*/2, /*route_cache=*/true,
@@ -85,7 +86,7 @@ struct SymmBuffer {
                tilexr_channels(reinterpret_cast<uint64_t*>(channels)),
                tilexr_combine_channels(reinterpret_cast<uint64_t*>(combine_channels)), tilexr_include(include) {
         DJ_HOST_ASSERT(rank < peers.size() and
-                       (peers.size() == 8 or peers.size() == 16 or peers.size() == 64) and bytes > 0);
+                       (peers.size() == 8 or peers.size() == 16 or peers.size() == 32 or peers.size() == 64) and bytes > 0);
         int32_t device_idx;
         DJ_ACL_CHECK(aclrtGetDevice(&device_idx));
         const c10::Device device(c10::DeviceType::PrivateUse1, device_idx);

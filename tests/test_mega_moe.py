@@ -704,6 +704,8 @@ if __name__ == '__main__':
     parser.add_argument('--samples-dir', type=Path, help='原生记录msprof逐launch耗时；TileXR记录逐rank功能校验与裁剪模式event样本')
     parser.add_argument('--measure-timer', action='store_true',
                         help='额外采集 10 轮预热、30 轮融合 task PMU 耗时，支持 timer 开关，默认关闭')
+    parser.add_argument('--measurement-warmups', type=int, default=10, help='TileXR Event 采样前的预热轮数')
+    parser.add_argument('--measurement-iterations', type=int, default=30, help='TileXR Event 正式采样轮数')
     parser.add_argument('--measure-combine', action='store_true',
                         help='记录融合 combine 的30轮原生timer包络；需 timer-dir 与 measure-timer，默认关闭')
     default_clock = int(Path(__file__).with_name('ep64-clock-align.default').read_text().strip())
@@ -750,6 +752,8 @@ if __name__ == '__main__':
         parser.error('--measure-timer requires --timer-dir or --samples-dir')
     if args.profile_timer and args.skip_prof:
         parser.error('--profile-timer requires profiling (omit --skip-prof)')
+    if args.measurement_warmups < 0 or args.measurement_iterations < 1:
+        parser.error('measurement-warmups 必须非负，measurement-iterations 必须为正')
     if args.timer_warmups < 0:
         parser.error('--timer-warmups must be non-negative')
     args.low_latency = None if args.low_latency == 'auto' else args.low_latency == '1'

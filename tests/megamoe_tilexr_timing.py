@@ -45,6 +45,8 @@ class TileXRTiming:
         from megamoe_tilexr_measure import sample_launch, WARMUPS, ITERATIONS, TIMING
         e, capacity, k, h, i, shared, clamp = self.config
         args, rank = self.args, self.rank
+        warmups = getattr(args, 'measurement_warmups', WARMUPS)
+        iterations = getattr(args, 'measurement_iterations', ITERATIONS)
         replay = {} if args.op_mode != 'full' else None
         case = f'case{index:03d}_bs{self.tokens}'
         result = dict(clock_align=bool(self.domain.clock), clock_alignment=self.alignments,
@@ -120,22 +122,22 @@ class TileXRTiming:
                         combine_samples.append(collect_combine_sample(self.timer, rank))
 
                 measurement = sample_launch(launch, prepare=prepare, before_launch=lambda context: context[4](),
-                                            after_launch=after, defer_ready=True)
+                                            after_launch=after, defer_ready=True, warmups=warmups, iterations=iterations)
                 if args.measure_combine:
-                    combine_samples = combine_samples[WARMUPS:]
+                    combine_samples = combine_samples[warmups:]
             else:
                 samples = []
-                for iteration in range(WARMUPS + ITERATIONS):
+                for iteration in range(warmups + iterations):
                     row = self.partial(timer=self.timer, combine=args.measure_combine, replay=replay)
-                    if iteration >= WARMUPS:
-                        samples.append(dict(iteration=iteration - WARMUPS + 1, duration_us=row['duration_us']))
+                    if iteration >= warmups:
+                        samples.append(dict(iteration=iteration - warmups + 1, duration_us=row['duration_us']))
                         if args.measure_combine:
                             combine_samples.append(row['combine'])
-                measurement = dict(timing=TIMING, warmups=WARMUPS, measured=ITERATIONS, samples=samples)
+                measurement = dict(timing=TIMING, warmups=warmups, measured=iterations, samples=samples)
             measurement.update(timer=bool(self.timer is not None), clock_align=bool(self.domain.clock))
             result['measurement'] = measurement
             if args.measure_combine:
-                result['combine_measurement'] = dict(timing='native_gm_timer_combine_envelope', warmups=WARMUPS,
-                    measured=ITERATIONS, samples=[dict(iteration=i + 1, duration_us=row['combine_envelope_us'])
+                result['combine_measurement'] = dict(timing='native_gm_timer_combine_envelope', warmups=warmups,
+                    measured=iterations, samples=[dict(iteration=i + 1, duration_us=row['combine_envelope_us'])
                                                  for i, row in enumerate(combine_samples)])
         return result
