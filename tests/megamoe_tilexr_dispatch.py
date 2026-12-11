@@ -191,8 +191,10 @@ def test(local_rank, args, *, control_group=None, native_group=None):
                     if combine_urma:
                         source_counts = domain.control.all_gather(local_counts)
                         local_experts = slice(rank * (e // world), (rank + 1) * (e // world))
+                        # TileXR 的同 server 非自身行也经 FullMesh 发送；原生路径只统计跨 server。
                         expected_sent = sum(int(row[local_experts].sum()) for source, row in enumerate(source_counts)
-                                            if source // args.num_processes != rank // args.num_processes)
+                                            if source != rank and
+                                            (not native or source // args.num_processes != rank // args.num_processes))
                         assert sum(sent_rows) == expected_sent, (rank, sent_rows, expected_sent)
                     domain.control.all_reduce(local_counts)
                     counts += local_counts
