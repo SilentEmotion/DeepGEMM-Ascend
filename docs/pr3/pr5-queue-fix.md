@@ -57,3 +57,16 @@ git diff --check
 后续在匹配的 A5/CANN 环境先完成 Host 与设备编译，再验证 EP16/64、同 server FullMesh、跨 server 的 2口/6口以及 self Memory，覆盖七模式、重复调用、ring 回绕、空路由和 skew。实测前需重建全部 rank 的 Host 扩展与 kernel，并重新创建 descriptor/workspace；旧 32B descriptor 不能跨版本复用。
 
 PR5 保持 draft，以上 CPU 结果不表示设备验收通过。M128 分支已合入本次修复，合入后的检查与限制见 [M128 设计方案第 17 节](block-m128-design.md)。
+
+
+## 最终输出校验范围（2026-12-11）
+
+按用户最新要求，统一 full/七模式入口的数据正确性只以最终输出判断。删除 URMA 行数、expert stats、metadata、token/scale、route weight、routed/shared output 和 combine_input 的对拍及对应快照、计数 collective；optional stats 传 None。结果记录不再生成 `expert_counts` 或 `urma_rows`，控制器不再要求这些中间数据字段。
+
+含 Combine 的模式直接比较最终输出；只运行 Dispatch 的模式在 event 区间外补齐 GMM 和 MTE Combine；no-combine/no-dispatch-combine 在区间外补齐 MTE Combine，再比较最终输出与准备 full 的结果。每轮都实际检查最终输出，不使用中间快照代替。准备 full、补齐 launch 不记录被测阶段的 timer/phase/clock。
+
+必要的输入准备、buffer 清毒、prefix/count/progress 恢复和 ring 容量前置约束继续用于构造有效调用。补齐 Combine 前清除各 route 的 active token 返回槽，防止旧数据掩盖漏写；这些操作用于构造输入与控制状态，不对中间 buffer 做数据正确性判断。
+
+61 项 Python CPU 测试通过，包含最终输出记录不依赖中间计数、最终输出检查任一失败时拒绝通过的回归。没有进行 NPU 实测；裁剪模式补齐路径仍需目标环境验证。
+
+本轮改动已由独立子 agent 复核，两个分支的 61 项 CPU 测试独立复跑通过，未发现尚未解决的确认缺陷。

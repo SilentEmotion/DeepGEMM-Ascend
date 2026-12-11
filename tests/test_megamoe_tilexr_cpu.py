@@ -17,15 +17,28 @@ from megamoe_tilexr import check_install, verify_dispatch_modes, dispatch_combin
 
 
 class TileXRContract(unittest.TestCase):
-    def test_combine_rows_include_fullmesh_and_cross_server_but_exclude_self(self):
-        import numpy as np
-        from megamoe_tilexr_modes import expected_combine_urma_rows
-        counts = np.zeros((16, 384), dtype=np.int32)
-        counts[0, 0] = 100  # Self uses Memory.
-        counts[1, 3], counts[7, 23] = 3, 5  # Same-server FullMesh.
-        counts[8, 7] = 7  # Cross-server shared QP.
-        counts[2, 24] = 99  # An expert owned by another rank.
-        self.assertEqual(expected_combine_urma_rows(counts, 0, 24), 15)
+    def test_full_records_check_final_outputs_without_intermediate_counters(self):
+        with TemporaryDirectory() as tmp, patch('megamoe_tilexr.dispatch_combine_policy', return_value=True):
+            root = Path(tmp)
+            args = SimpleNamespace(comm_backend='tilexr', hosts=['node0', 'node1'], num_processes=1,
+                                   num_tokens=[32], tilexr_rounds=3, op_mode='full', combine_policy='urma-v0')
+            for rank in range(2):
+                folder = root / f'node{rank:02d}'
+                folder.mkdir()
+                record = dict(rank=rank, world_size=2, tokens_per_rank=32, op_mode='full',
+                              rounds=3, cleanup_completed=True, dispatch='tilexr-udma-write',
+                              combine='tilexr-urma-v0', validation_control='tilexr-bootstrap',
+                              finite_output='PASS', repeated_output='PASS', mte_combine_reference='PASS')
+                (folder / f'rank{rank:04d}_tilexr_dispatch.json').write_text(json.dumps([record]))
+            verify_dispatch_modes(args, root)
+            target = root / 'node01/rank0001_tilexr_dispatch.json'
+            records = json.loads(target.read_text())
+            for field in ('finite_output', 'repeated_output', 'mte_combine_reference'):
+                records[0][field] = 'FAIL'
+                target.write_text(json.dumps(records))
+                with self.subTest(field=field), self.assertRaisesRegex(RuntimeError, '阶段校验失败'):
+                    verify_dispatch_modes(args, root)
+                records[0][field] = 'PASS'
 
     def test_supported_topologies_and_transport_are_checked_before_domain_init(self):
         for world, urma in ((8, False), (16, False), (16, True), (64, False), (64, True)):

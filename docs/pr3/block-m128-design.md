@@ -1,6 +1,6 @@
 # MegaMoE 全局 BLOCK_M=128 设计方案
 
-状态：已在 `megamoe-128block-test1.0` 分支实现并完成 CPU 回归，尚未完成 Host/设备编译和 NPU 验证。更新日期：2026-12-11。实现和 PR5 修复同步记录见第 16、17 节。
+状态：已在 `megamoe-128block-test1.0` 分支实现并完成 CPU 回归，尚未完成 Host/设备编译和 NPU 验证。更新日期：2026-12-11。实现和 PR5 修复同步记录见第 16、17 节；数据正确性验收以第 18 节的最新要求为准。
 
 源码基线：`DeepGEMM-pr3-dispatch-v5` 的 `7c66414`（PR #5），其上游为 PR #3 的 `173bb19`。PR #5 原提交已确认存在 Combine 多写者、队列/SQ/CQ 游标错配和 Dispatch ready 地址混用。本分支已合入修复提交 `9cdc0b2332487a15b9ee76b84cdef8403cbf4525`；修复后仍只有 CPU 证据，不能视为已验证的设备基线。
 
@@ -396,3 +396,16 @@ CPU 检查不覆盖完整设备 kernel 的异步流水。Host/设备构建、EP1
 子 agent 对 M128 相对修复后 PR5 的完整差异做独立审查，确认 M128 的行分配、双 64 行 stage、SF stride、L1 布局和 PR5 队列修复完整保留，未发现已确认的生产代码缺陷。
 
 审查发现一项 P2 验证缺陷：七模式的预期 Combine URMA 行数只统计跨 server 来源，遗漏同 server FullMesh，会误报正确发送。已改为统计所有非本卡来源，并保留本 rank 专家范围筛选；新增 self、同 server、跨 server 混合计数回归，同步补回 PR5。修正后由子 agent 聚焦复核，61 项 Python CPU 测试独立复跑通过，未发现新问题。对应行数统计补正已作为 `7cfb675` 补回 PR5。审查与 CPU 检查仍不能替代目标环境的 Host/设备编译和 NPU 验收。
+
+
+## 18. 最终输出校验范围（2026-12-11）
+
+按用户最新要求，统一 full/七模式入口的数据正确性只以最终输出判断。删除 URMA 行数、expert stats、metadata、token/scale、route weight、routed/shared output 和 combine_input 的对拍及对应快照、计数 collective；optional stats 传 None。结果记录不再生成 `expert_counts` 或 `urma_rows`，控制器不再要求这些中间数据字段。
+
+含 Combine 的模式直接比较最终输出；只运行 Dispatch 的模式在 event 区间外补齐 GMM 和 MTE Combine；no-combine/no-dispatch-combine 在区间外补齐 MTE Combine，再比较最终输出与准备 full 的结果。每轮都实际检查最终输出，不使用中间快照代替。准备 full、补齐 launch 不记录被测阶段的 timer/phase/clock。
+
+必要的输入准备、buffer 清毒、prefix/count/progress 恢复和 ring 容量前置约束继续用于构造有效调用。补齐 Combine 前清除各 route 的 active token 返回槽，防止旧数据掩盖漏写；这些操作用于构造输入与控制状态，不对中间 buffer 做数据正确性判断。
+
+61 项 Python CPU 测试通过，包含最终输出记录不依赖中间计数、最终输出检查任一失败时拒绝通过的回归。没有进行 NPU 实测；裁剪模式补齐路径仍需目标环境验证。
+
+本轮改动已由独立子 agent 复核，两个分支的 61 项 CPU 测试独立复跑通过，未发现尚未解决的确认缺陷。

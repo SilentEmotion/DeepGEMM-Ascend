@@ -208,7 +208,7 @@ def verify_dispatch_modes(args, output):
                     record.get('combine') != (('native-urma-v0' if args.comm_backend == 'hccl' else 'tilexr-urma-v0') if use_urma else 'mte')):
                 raise RuntimeError(f'TileXR裁剪结果来源不一致: {path}')
             if args.op_mode == 'full':
-                valid = all(record[k] == 'PASS' for k in ('finite_output', 'repeated_output', 'expert_counts'))
+                valid = all(record[k] == 'PASS' for k in ('finite_output', 'repeated_output'))
                 if use_urma:
                     valid &= record['mte_combine_reference'] == 'PASS'
             else:

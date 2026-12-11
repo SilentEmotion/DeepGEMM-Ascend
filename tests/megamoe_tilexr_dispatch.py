@@ -157,9 +157,6 @@ def test(local_rank, args, *, control_group=None, native_group=None):
                 views = domain.slice_inputs(domain.handle)
                 progress_blocks = deep_gemm._C._tilexr_stage_views(
                     domain.handle, e, capacity, k, h, i, shared)['progress'].shape[1]
-                stats = torch.zeros(e // world, dtype=torch.int32, device='npu')
-                reference_stats = torch.zeros_like(stats)
-                counts = torch.zeros(e, dtype=torch.int32)
                 references = {}
                 mode_records = []
                 for iteration in range(args.tilexr_rounds):
@@ -172,31 +169,19 @@ def test(local_rank, args, *, control_group=None, native_group=None):
                         mode_records.append(timing.partial(warmup=True))
                         continue
                     y = torch.empty((tokens, h), dtype=torch.bfloat16, device='npu')
-                    timing.full(y, stats, combine_urma)
+                    timing.full(y, None, combine_urma)
                     torch.npu.synchronize()
                     actual = y.cpu()
-                    sent_rows = domain.handle.combine_urma_rows.cpu().tolist() if combine_urma else None
                     if combine_urma:
                         expected = torch.empty_like(y)
-                        deep_gemm._C.fp8_fp4_mega_moe(expected, *weights, *shared_weights, reference_stats, domain.handle,
+                        deep_gemm._C.fp8_fp4_mega_moe(expected, *weights, *shared_weights, None, domain.handle,
                             domain.handle.buffer_ptrs, rank, capacity, e, k, h, i, shared,
                             (1, 1, 32), 'swiglu', clamp, True, None, None, True, None, False, 0, None, False, None)
                         torch.npu.synchronize()
                         torch.testing.assert_close(actual, expected.cpu(), rtol=0, atol=0)
-                        assert min(sent_rows) >= 0
                     assert torch.isfinite(actual.float()).all()
                     if seed in references: check_output(actual, references[seed])
                     else: references[seed] = actual
-                    local_counts = torch.bincount(routes.cpu().flatten(), minlength=e).to(torch.int32)
-                    if combine_urma:
-                        source_counts = domain.control.all_gather(local_counts)
-                        local_experts = slice(rank * (e // world), (rank + 1) * (e // world))
-                        expected_sent = sum(int(row[local_experts].sum()) for source, row in enumerate(source_counts)
-                                            if source // args.num_processes != rank // args.num_processes)
-                        assert sum(sent_rows) == expected_sent, (rank, sent_rows, expected_sent)
-                    domain.control.all_reduce(local_counts)
-                    counts += local_counts
-                    torch.testing.assert_close(stats.cpu(), counts.reshape(world, -1)[rank], rtol=0, atol=0)
                 instrumentation = timing.collect(index, actual if args.op_mode == 'full' else None)
                 # borrowed views必须在销毁TileXR owner前释放。
                 views = destination = None
@@ -214,8 +199,8 @@ def test(local_rank, args, *, control_group=None, native_group=None):
                 continue
             record = dict(rank=rank, world_size=world, tokens_per_rank=tokens, op_mode='full',
                           dispatch=dispatch_backend, combine=('native-urma-v0' if native else 'tilexr-urma-v0') if combine_urma else 'mte', rounds=args.tilexr_rounds,
-                          mte_combine_reference='PASS' if combine_urma else 'NOT_RUN', urma_rows=sent_rows,
-                          finite_output='PASS', repeated_output='PASS', expert_counts='PASS', cleanup_completed=True)
+                          mte_combine_reference='PASS' if combine_urma else 'NOT_RUN',
+                          finite_output='PASS', repeated_output='PASS', cleanup_completed=True)
             record['output_sha256'] = hashlib.sha256(actual.view(torch.int16).numpy().tobytes()).hexdigest()
             record['validation_control'] = validation_control
             record['torch_process_group_initialized'] = dist.is_initialized()
