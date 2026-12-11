@@ -34,7 +34,8 @@ inline constexpr bool kTileXRReturn = false;
 template <const auto& kWorkspace>
 __aicore__ inline uint64_t return_bank_offset(__gm__ uint8_t* buffer) {
     if constexpr (kTileXRReturn)
-        return layout::combine_bank(asc_load_dev(&kWorkspace.retired.get_ptr(buffer)->epoch) + 1) *
+        // CANN 9.3 may leave the constexpr helper unresolved in the mixed Cube object.
+        return ((asc_load_dev(&kWorkspace.retired.get_ptr(buffer)->epoch) + 1) & uint64_t{1}) *
                kWorkspace.combine_bank_elems;
     return 0;
 }
