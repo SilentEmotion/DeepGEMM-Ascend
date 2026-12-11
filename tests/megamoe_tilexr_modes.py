@@ -12,6 +12,11 @@ MODES = {
 }
 
 
+def expected_combine_urma_rows(all_counts, rank, num_local_experts):
+    selection = slice(rank * num_local_experts, (rank + 1) * num_local_experts)
+    return sum(int(row[selection].sum()) for source, row in enumerate(all_counts) if source != rank)
+
+
 def run_mode(domain, group, args, config, weights, shared_weights, tokens, phase_trace=None,
              *, native_timer=None, clock=None, warmup=True, measure_combine=False, replay=None):
     from contextlib import nullcontext
@@ -164,9 +169,7 @@ def run_mode(domain, group, args, config, weights, shared_weights, tokens, phase
             routes = inputs[2][:tokens].cpu()
             local_counts = torch.bincount(routes.flatten(), minlength=e).to(torch.int32)
             all_counts = control.all_gather(local_counts)
-            selection = slice(rank * (e // world), (rank + 1) * (e // world))
-            expected_rows = sum(int(row[selection].sum()) for source, row in enumerate(all_counts)
-                                if source // 8 != rank // 8)
+            expected_rows = expected_combine_urma_rows(all_counts, rank, e // world)
             assert sum(rows) == expected_rows, (rank, rows, expected_rows)
         if measured:
             result = dict(op_mode=mode, executed_stages=list(phases), correctness='PASS',

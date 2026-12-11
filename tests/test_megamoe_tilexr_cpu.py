@@ -17,6 +17,16 @@ from megamoe_tilexr import check_install, verify_dispatch_modes, dispatch_combin
 
 
 class TileXRContract(unittest.TestCase):
+    def test_combine_rows_include_fullmesh_and_cross_server_but_exclude_self(self):
+        import numpy as np
+        from megamoe_tilexr_modes import expected_combine_urma_rows
+        counts = np.zeros((16, 384), dtype=np.int32)
+        counts[0, 0] = 100  # Self uses Memory.
+        counts[1, 3], counts[7, 23] = 3, 5  # Same-server FullMesh.
+        counts[8, 7] = 7  # Cross-server shared QP.
+        counts[2, 24] = 99  # An expert owned by another rank.
+        self.assertEqual(expected_combine_urma_rows(counts, 0, 24), 15)
+
     def test_supported_topologies_and_transport_are_checked_before_domain_init(self):
         for world, urma in ((8, False), (16, False), (16, True), (64, False), (64, True)):
             with self.subTest(world=world, urma=urma):

@@ -1,8 +1,8 @@
 # MegaMoE 全局 BLOCK_M=128 设计方案
 
-状态：已在 `megamoe-128block-test1.0` 分支实现并完成 CPU 回归，尚未完成 Host/设备编译和 NPU 验证。日期：2026-12-10。实施记录见第 16 节。
+状态：已在 `megamoe-128block-test1.0` 分支实现并完成 CPU 回归，尚未完成 Host/设备编译和 NPU 验证。更新日期：2026-12-11。实现和 PR5 修复同步记录见第 16、17 节。
 
-源码基线：`DeepGEMM-pr3-dispatch-v5` 的 `7c66414`（PR #5），其上游为 PR #3 的 `173bb19`。PR #5 的通信域改造仍为未完成设备验证的草稿；本文不把它当作已验证基线。实施时必须先固定实际采用的基础提交并检查其 Host/设备编译及通信行为。
+源码基线：`DeepGEMM-pr3-dispatch-v5` 的 `7c66414`（PR #5），其上游为 PR #3 的 `173bb19`。PR #5 原提交已确认存在 Combine 多写者、队列/SQ/CQ 游标错配和 Dispatch ready 地址混用。本分支已合入修复提交 `9cdc0b2332487a15b9ee76b84cdef8403cbf4525`；修复后仍只有 CPU 证据，不能视为已验证的设备基线。
 
 ## 1. 目标与范围
 
@@ -359,3 +359,40 @@ python setup.py build_ext --build-temp /tmp/megamoe-m128-host-build \
 Host/设备模板编译、SF72 stride 的目标版本支持、FIX/SwiGLU 双 stage 的异步行为、URMA 通信和 ring 多轮回收、EP64 数值与受控提前启动、性能对照均待在匹配环境验收。第 13 节是后续验收矩阵，不表示这些项目已执行。PR #5 基础通信行为也没有因本次 CPU 检查获得硬件验证。
 
 所有 rank 必须重建并加载同一版本 Host 扩展和 kernel，重新分配 workspace；禁止复用 M256 的 handle、SF 数据或 no-dispatch 快照。既有 M256 性能报告和已部署安装包的验证结论不适用于本分支。
+
+
+## 17. M128 同步 PR5 修复（2026-12-11）
+
+### 17.1 合入内容
+
+保留 `e087d7f` 的 M128 实现，通过普通 merge 合入 PR5 修复 `9cdc0b2`；不重写已推送历史。生产代码自动合并，README 的版本说明冲突已处理。
+
+Dispatch 和 Combine 都按 `owner = dst_rank % 32` 分核。EP64 每核负责 `core`、`core+32` 两个目的槽位；本卡使用 Memory，同 server 使用 FullMesh，跨 server 保留发送端 rank/core 的二口/六口选择。Combine 遍历当前 M128 block 的真实 route metadata，仅由目的 rank 的 owner 发送该行；没有数据的核仍按既有协议贡献 block progress。
+
+Combine 批次绑定物理 SQ，shared QP 的多个目的 rank 使用同一组游标；换到另一条物理 SQ 前先提交并回收。批次重新读取 GM 中的 SQ head/tail，以 SQ frontier 回收，处理跨阶段已回收目标和 uint32 回绕。同核提交 Dispatch 前先发布 UB 中未提交的 Combine WQE，防止占用相同槽位。Combine 实际发送行数单独计数。
+
+内部 descriptor 从 32B 改为 40B：URMA remote VA 用于 payload WQE，独立 peer-memory VA 用于 ready，且 ready 在 payload 完成后发布。Host 描述头与设备 helper 分离，设备访问保留地址空间限定。完整修复依据见仓库 `docs/pr3/pr5-queue-fix.md`。
+
+### 17.2 保留的 M128 参数与行为
+
+- 两套 `BLOCK_M=128`、`BLOCK_N=256`、`BLOCK_K=256`；FIX/SwiGLU 两个 64 行 stage。
+- AIV0/AIC L1B 起点均为 96KiB；SF chunk=72 pair，总 L1 用量 504KiB。
+- fast metadata 支持上限仍为 4096 token，completion window 仍为 16 个 block；典型 48-block ring 为 6144 行。
+- expert 行区间继续按 FRAC_MN=16 均分，129 行为 80/49，257 行为 96/96/65；Host/Python 重放读取实际 M。
+- GMM1 的 Dispatch ready 仍需要全部 32 个发布角色；GMM2 等待全部 GMM1 N task，计数不能随行数减半。
+- Reduce 的 token/topk 数学语义、默认首块 MTE 特例、AIC/AIV 角色及 TileXR SDK 均保持。
+
+### 17.3 合入后验证
+
+合入后重新运行，61 项 Python CPU 测试及 5 个 C++ 回归通过：`megamoe_block_m_cpu.cpp`、`pod_union_schedule_cpu.cpp`、`combine_qp_layout_cpu.cpp`、`combine_window_progress_cpu.cpp`、`tilexr_queue_cpu.cpp`。前四项命令见 16.2；队列测试的固定 TileXR SDK 及 CPU stub 命令见 `docs/pr3/pr5-queue-fix.md`。
+
+队列测试补充从 `UINT32_MAX` 开始的批次，覆盖一次 UB→SQ 拷贝同时跨越 SQ 物理环尾和 uint32 游标回绕，并检查两个槽位中真实 WQE 的序号、目的 TPN 与 remote VA。M128 cursor/task 测试继续覆盖 16 个行数边界、空 expert、LL0/LL1 和 shared 129 行产生两个 block。
+
+CPU 检查不覆盖完整设备 kernel 的异步流水。Host/设备构建、EP16/64 数值和链路、受控 GMM1 提前启动及性能仍未验收，不能沿用 PR5 原提交或旧 M256 的实测结论。运行前全部 rank 必须重建 Host 扩展/kernel，并重新创建 40B descriptor 和 M128 workspace；不能复用旧 descriptor、handle 或重放快照。
+
+
+### 17.4 独立审查与验证修正
+
+子 agent 对 M128 相对修复后 PR5 的完整差异做独立审查，确认 M128 的行分配、双 64 行 stage、SF stride、L1 布局和 PR5 队列修复完整保留，未发现已确认的生产代码缺陷。
+
+审查发现一项 P2 验证缺陷：七模式的预期 Combine URMA 行数只统计跨 server 来源，遗漏同 server FullMesh，会误报正确发送。已改为统计所有非本卡来源，并保留本 rank 专家范围筛选；新增 self、同 server、跨 server 混合计数回归，同步补回 PR5。修正后由子 agent 聚焦复核，61 项 Python CPU 测试独立复跑通过，未发现新问题。对应行数统计补正已作为 `7cfb675` 补回 PR5。审查与 CPU 检查仍不能替代目标环境的 Host/设备编译和 NPU 验收。

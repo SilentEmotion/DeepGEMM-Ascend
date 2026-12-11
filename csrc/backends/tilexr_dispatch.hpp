@@ -93,7 +93,7 @@ static py::dict tilexr_dispatch_domain(uint64_t library, uint64_t communicator, 
         return peer / 8 == rank / 8;
     };
     const auto shared_qp = [rank](uint32_t peer) {
-        const uint32_t core = peer % 32;
+        const uint32_t core = ep64_dispatch::tilexr_peer_owner(peer);
         return rank % 4 == core % 4 ? 32U + core : core;
     };
     const auto append_channel = [&](std::vector<ep64_dispatch::TileXRChannel>& out, uint32_t peer) {
@@ -111,7 +111,8 @@ static py::dict tilexr_dispatch_domain(uint64_t library, uint64_t communicator, 
         DJ_ACL_CHECK(aclrtMemcpy(&remote, sizeof(remote), remote_ptr, sizeof(remote), ACL_MEMCPY_DEVICE_TO_HOST));
         DJ_HOST_ASSERT(remote.addr != 0 and bytes + payload_offset <= remote.len,
                        "TileXR remote registration does not cover unified payload workspace");
-        out.push_back({info_ptr, remote.addr + payload_offset, bytes, peer, qp});
+        out.push_back({info_ptr, remote.addr + payload_offset, bytes, peer, qp,
+                       static_cast<uint64_t>(peers[peer])});
     };
     for (uint32_t peer = 0; peer < world; ++peer)
         append_channel(descriptions, peer);

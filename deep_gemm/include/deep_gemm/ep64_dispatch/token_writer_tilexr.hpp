@@ -1,8 +1,7 @@
 #pragma once
 // Copyright (c) 2026, DeepGEMM Ascend contributors.
 // 复用TileXR队列描述和CQ协议；ASC C提交路径使用固定事件7，不创建TPipe。
-#include <deep_gemm/ep64_dispatch/tilexr_channel.hpp>
-#include <tilexr/comm/udma/device/api.h>
+#include <deep_gemm/ep64_dispatch/tilexr_queue.hpp>
 
 namespace deep_gemm::ep64_dispatch::urma {
 inline constexpr uint32_t kDispatchWriteWorkspaceAlignment = 32;
@@ -19,8 +18,8 @@ class TokenWriter {
                                            __gm__ const uint64_t* value) {
         const auto d = descriptor(channel);
         asc_sync_data_barrier(DSB_DDR);
-        asc_store_dev(reinterpret_cast<__gm__ uint64_t*>(d->remote_base + dst),
-                      asc_load_dev(value));
+        asc_store_dev(reinterpret_cast<__gm__ uint64_t*>(d->peer_memory_base + dst),
+                      asc_load_dev(const_cast<__gm__ uint64_t*>(value)));
     }
     __aicore__ int32_t post(uint64_t channel, uint64_t offset, __gm__ const void* source, uint64_t bytes) {
         if (scratch_ == nullptr or channel == 0 or source == nullptr) return -1;

@@ -1570,7 +1570,16 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     constexpr bool kHasSharedExperts = kConfig.num_shared_experts > 0;
     constexpr uint32_t num_first_wave_blocks = ceil_div(kNumAICores, kConfig.get_num_linear1_n_blocks());
     constexpr uint32_t experts_per_rank = kConfig.num_experts / kConfig.num_ranks;
-    const bool priority_owner = kWorkspace.dispatch_urma_prioritize_epilogue and core_idx < kConfig.num_ranks - 1;
+#if defined(DEEP_GEMM_DISPATCH_TILEXR)
+    static_assert(kTileXRQueueOwners == kNumAICores);
+    // The Host TileXR entry uses the priority owner path for every destination.
+    static_assert(kWorkspace.dispatch_urma_prioritize_epilogue);
+    const bool has_send_peer = core_idx < kConfig.num_ranks and
+        (core_idx != rank_idx or core_idx + kNumAICores < kConfig.num_ranks);
+#else
+    const bool has_send_peer = core_idx < kConfig.num_ranks - 1;
+#endif
+    const bool priority_owner = kWorkspace.dispatch_urma_prioritize_epilogue and has_send_peer;
 
     constexpr uint32_t kNumOutputSFPairs = 2;
     constexpr uint32_t kNumUBAlignmentBytes = 32;
@@ -1653,9 +1662,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         reinterpret_cast<__gm__ TileXRChannel*>(sym_buffer.combine_urma_channels), rank_idx, core_idx);
     const uint32_t batch_rows = num_tokens > 256 ? 32u : tilexr_combine::kBatchRows;
     const uint32_t overlap_rows = num_tokens <= 128 ? 1u : (num_tokens <= 256 ? 4u : 16u);
-    const uint32_t initial_urma_head = jetty_state->head;
     const auto retire_urma = [&]() __aicore__ {
-        comm::wait_until([&]() __aicore__ { return jetty.poll() == jetty_state->completions; },
+        comm::wait_until([&]() __aicore__ { return jetty.poll() == jetty_state->sq_end; },
                          [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
         jetty_state->start_head = jetty_state->head;
     };
@@ -2194,8 +2202,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     bool recv_counts_ready = not kWorkspace.dispatch_urma_pack_after_recv_counts;
     uint64_t recv_counts_gate_begin = 0;
     if constexpr (kRunDispatch and kWorkspace.dispatch_urma_write_peer_owner) {
-        if (core_idx < kConfig.num_ranks - 1) {
+        if (has_send_peer) {
+#if defined(DEEP_GEMM_DISPATCH_TILEXR)
+            const uint32_t peer = core_idx == rank_idx ? core_idx + kNumAICores : core_idx;
+#else
             const uint32_t peer = core_idx < rank_idx ? core_idx : core_idx + 1;
+#endif
             const auto init_status = peer_writer.init(
                 reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(writer_workspace)),
                 urma::kDispatchWriteWorkspaceBytes);
@@ -2238,10 +2250,21 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             if constexpr (kWorkspace.dispatch_urma_prioritize_epilogue) {
                 for (uint32_t i = 0; i < priority_peer_slots; ++i) {
                     const uint32_t peer_slot = core_idx + i * kNumAICores;
+#if defined(DEEP_GEMM_DISPATCH_TILEXR)
+                    if (peer_slot >= kConfig.num_ranks)
+                        break;
+                    if (peer_slot == rank_idx)
+                        continue;
+#else
                     if (peer_slot >= kConfig.num_ranks - 1)
                         break;
+#endif
                     auto& state = priority_peers[i];
+#if defined(DEEP_GEMM_DISPATCH_TILEXR)
+                    state.rank = peer_slot;
+#else
                     state.rank = peer_slot < rank_idx ? peer_slot : peer_slot + 1;
+#endif
                     state.channel = layout::SymBuffer::channel_for_peer(sym_buffer, state.rank);
                     if (i != 0 and not peer_writer.can_track_pending_batches(state.channel, 1)) {
                         __asc_aicore::printf("MegaMoE Dispatch cannot track batches: rank=%u peer=%u\n",
@@ -2543,7 +2566,14 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         uint32_t m_idx_in_block;
         uint32_t valid_m;
     };
-    CombinePushState push{.m_idx_in_block = core_idx};
+#if DEEP_GEMM_COMBINE_TILEXR
+    const uint32_t push_first_row = 0;
+    constexpr uint32_t push_row_stride = 1;
+#else
+    const uint32_t push_first_row = core_idx;
+    constexpr uint32_t push_row_stride = kNumAICores;
+#endif
+    CombinePushState push{.m_idx_in_block = push_first_row};
 
     // Send BF16 rows
     const auto advance_combine_push = [&]() __aicore__ {
@@ -2558,7 +2588,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         }
         if (push.pool_block_idx == num_routed_m_blocks)
             return;
-        if (push.m_idx_in_block == core_idx and not comm::is_block_ready<kWorkspace>(
+        if (push.m_idx_in_block == push_first_row and not comm::is_block_ready<kWorkspace>(
                 buffer, kRunGmm ? layout::kLinear2Ready : layout::kDispatched, num_shared_m_blocks + push.pool_block_idx,
                 kRunGmm ? kConfig.get_num_linear2_n_blocks() : kNumAICores)) {
 #if DEEP_GEMM_COMBINE_TILEXR
@@ -2568,16 +2598,25 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         }
 
         const uint32_t pool_block_idx = push.pool_block_idx;
-        if (push.m_idx_in_block == core_idx)
+        if (push.m_idx_in_block == push_first_row)
             push.valid_m = push.expert.advance_to(buffer, pool_block_idx);
         const auto src_metadata_base = kWorkspace.routed.src_metadata.get_ptr(buffer, static_cast<uint64_t>(pool_block_idx) * BLOCK_M);
         const auto src_block = routed_output + kConfig.get_ring_m_idx(pool_block_idx) * kConfig.hidden;
 
         const uint64_t push_begin = trace.now();
-        const uint32_t push_m_begin = push.m_idx_in_block;
+        uint32_t pushed_rows = 0;
         for (uint32_t step_idx = 0; step_idx < (kLowLatency ? 1u : kNumCommRowsPerStep) and push.m_idx_in_block < push.valid_m; ++ step_idx) {
+#if DEEP_GEMM_COMBINE_TILEXR
+            // Scan route metadata, then send only this core's destinations.
+            while (push.m_idx_in_block < push.valid_m and tilexr_peer_owner(
+                       asc_load_dev(src_metadata_base + push.m_idx_in_block) >> 24) != core_idx)
+                ++push.m_idx_in_block;
+            if (push.m_idx_in_block == push.valid_m)
+                break;
+#endif
             const uint32_t m_idx_in_block = push.m_idx_in_block;
-            push.m_idx_in_block += kNumAICores;
+            push.m_idx_in_block += push_row_stride;
+            ++pushed_rows;
             const uint32_t stage_idx = push.stage_idx;
             if (++ push.stage_idx == num_push_stages)
                 push.stage_idx = 0;
@@ -2588,9 +2627,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             const uint32_t dst_rank_idx = combine_metadata >> 24;
 #if DEEP_GEMM_COMBINE_TILEXR
             if (jetty.has_peer(dst_rank_idx)) {
+                if (jetty.num_written_wqes != 0 and not jetty.same_queue(dst_rank_idx))
+                    submit_urma();
                 if (jetty.num_written_wqes == 0) {
+                    jetty.select_peer(dst_rank_idx);
                     if (jetty_state->head - jetty_state->start_head + batch_rows + 4 >= jetty_state->sq_depth or
-                        jetty_state->completions - jetty_state->completed + batch_rows >= jetty_state->cq_depth)
+                        jetty_state->sq_end - jetty_state->sq_completed + batch_rows >= jetty_state->cq_depth)
                         retire_urma();
                     jetty.begin_stage(jetty_state->head);
                 }
@@ -2618,12 +2660,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                           kConfig.hidden * sizeof(bfloat16_t), asc_store_l2_cache_mode::NOTALLOC_CLEAN);
             asc_unlock(PIPE_MTE3, stage_idx);
         }
-        if ((kTrace or PhaseTrace<kTrace>::kTimer) and push.m_idx_in_block != push_m_begin)
+        if ((kTrace or PhaseTrace<kTrace>::kTimer) and pushed_rows != 0)
             trace.end(PhaseEvent::CombineIssue, push_begin, pool_block_idx, push.expert.local_expert_idx,
-                      (push.m_idx_in_block - push_m_begin) / kNumAICores);
+                      pushed_rows);
 
         if (push.m_idx_in_block >= push.valid_m) {
-            push.m_idx_in_block = core_idx;
+            push.m_idx_in_block = push_first_row;
             ++ push.pool_block_idx;
 
             // Enqueue completion publication after this batch's stores, including empty row owners
@@ -2704,6 +2746,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             }
         }
         if constexpr (kWorkspace.dispatch_urma_prioritize_epilogue) {
+#if DEEP_GEMM_COMBINE_TILEXR
+            // Publish reserved Combine slots before Dispatch reads the shared
+            // SQ head. Both submitters run serially on the same owner AIV1.
+            if (not packing_finished)
+                submit_urma();
+#endif
             bool try_pack = pack_eligible and recv_counts_ready;
             if (try_pack and prefetch_round) {
                 // SwiGLU may have become ready while this core was receiving.
@@ -2863,7 +2911,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     submit_urma();
     retire_urma();
     jetty.close();
-    asc_store_dev(sym_buffer.combine_urma_rows + core_idx, jetty_state->committed_head - initial_urma_head);
+    asc_store_dev(sym_buffer.combine_urma_rows + core_idx, jetty.submitted_rows);
 #endif
     if constexpr (not kRunCombine) {
         comm::wait_until([&]() __aicore__ {

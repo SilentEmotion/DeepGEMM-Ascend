@@ -2,9 +2,9 @@
 
 本指南用于双机各8卡、EP16：TileXR负责通信域和peer-memory，选择URMA时也持有SQ/CQ；DeepGEMM执行MTE或迁移的URMA Dispatch、GMM及Combine。支持七种阶段组合，包括仅运行非通信计算的`no-dispatch-combine`。建议先以BS32、timer0/clock0确认正确性，再按能力矩阵开启打点。
 
-`megamoe-128block-test1.0` 分支采用全局 128 行 block，基于 PR #5 的 `7c66414`。配套参数、布局和验证记录见 [M128 设计方案](block-m128-design.md)。该分支仅完成 CPU 回归，尚无 Host/设备编译或 NPU 结果；下文历史 16p 记录不代表 M128 已通过，运行前须重建全部 rank 的扩展、kernel 和 workspace。
+`megamoe-128block-test1.0` 分支采用全局 128 行 block，并已合入 PR5 的 `9cdc0b2` 队列与 ready 地址修复。配套参数、布局和验证记录见 [M128 设计方案](block-m128-design.md)。该分支仅完成 CPU 回归，尚无 Host/设备编译或 NPU 结果；下文历史 16p 记录不代表 M128 已通过，运行前须重建全部 rank 的扩展、kernel、descriptor 和 workspace。
 
-入口已补充每机8卡的EP8/16/64拓扑：EP8使用MTE，URMA Dispatch接受EP16/64。peer映射和clock借用区按实际rank数构造；URMA Dispatch使用QP `0..world-2`，Combine使用 `world..world+31`，EP16仍为原来的48个QP，EP64为96个QP。新增EP8/64仅完成CPU检查，尚未完成C++/设备编译或实机验证，不能将下文16p结果扩展到8p/64p。绿区因资源占用已暂停，不能据本文自动恢复测试。
+入口已补充每机8卡的EP8/16/64拓扑：EP8使用MTE，URMA Dispatch接受EP16/64。PR3 历史布局将 Dispatch 和 Combine 分到不同 QP 区间；PR5 已改为 64 个 shared QP 加 7 个 FullMesh QP，两阶段按目的 rank 共用发送 owner。PR5 的队列与 ready 地址修复、构建要求和验证范围见[修复记录](pr5-queue-fix.md)。当前 PR5 仅完成 CPU 回归，尚未完成 CANN/设备编译和实机验收；下文历史 16p 结果不适用于 PR5。绿区因资源占用已暂停，不能据本文自动恢复测试。
 
 **a5-31-22/23的16p full已跑通**：2026-12-08，BS32、URMA Dispatch＋URMA Combine、三轮功能校验、timer0/clock0，16rank全部通过且前后空闲。已部署的主机可直接使用“首次运行”中的命令和现成`env-bind.sh`，无需重新clone、构建或覆盖环境文件。
 
